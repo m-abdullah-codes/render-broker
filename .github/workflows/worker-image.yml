@@ -9,7 +9,7 @@ on:
         description: Blender version (must match your local Blender)
         default: "5.2.2"
   push:
-    paths: ["worker/**"]
+    paths: ["worker/Dockerfile"]
 
 jobs:
   build:

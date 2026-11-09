@@ -31,6 +31,9 @@ export interface Env {
   MAX_USD_PER_DAY: string;
   WORKER_LOST_SECONDS: string;
   LAUNCH_TIMEOUT_SECONDS: string;
+  PULL_TIMEOUT_SECONDS?: string;
+  BOOT_TIMEOUT_SECONDS?: string;
+  VAST_TEARDOWN_SECONDS?: string;
   MAX_ATTEMPTS: string;
   WARM_POOL_MAX?: string;
 }
@@ -207,8 +210,15 @@ async function requireWorker(req: Request, env: Env): Promise<WorkerRow> {
 
 // ---------------------------------------------------------------- accounting
 
-function workerCostSoFar(w: { registered_at: number; price_hr: number }, at = now()): number {
-  return (Math.max(0, at - w.registered_at) * w.price_hr) / 3600;
+/** Seconds a provider keeps billing after the destroy call succeeds. Vast: 190-230 s (GPU and disk) on all 3
+ *  machines checked against its own per-instance charges, 2026-11-09. Every machine pays it once, so live
+ *  costs include it before it happens: budget caps then hold against the real bill. */
+function teardownS(env: Env, provider: string): number {
+  return provider === "vast" ? num(env.VAST_TEARDOWN_SECONDS, 210) : 0;
+}
+
+function workerCostSoFar(env: Env, w: { registered_at: number; price_hr: number; provider: string }, at = now()): number {
+  return ((Math.max(0, at - w.registered_at) + teardownS(env, w.provider)) * w.price_hr) / 3600;
 }
 
 async function spentToday(env: Env): Promise<number> {
@@ -217,16 +227,17 @@ async function spentToday(env: Env): Promise<number> {
     .bind(day0)
     .first<{ s: number }>();
   const live = await env.DB.prepare(
-    "SELECT registered_at, price_hr FROM workers WHERE status IN ('idle','busy')",
-  ).all<{ registered_at: number; price_hr: number }>();
+    "SELECT registered_at, price_hr, provider FROM workers WHERE status IN ('idle','busy')",
+  ).all<{ registered_at: number; price_hr: number; provider: string }>();
   let s = ended?.s || 0;
-  for (const w of live.results) s += (Math.max(0, now() - Math.max(w.registered_at, day0)) * w.price_hr) / 3600;
+  for (const w of live.results)
+    s += ((Math.max(0, now() - Math.max(w.registered_at, day0)) + teardownS(env, w.provider)) * w.price_hr) / 3600;
   return s;
 }
 
 /** End a worker: settle its cost, charge unattributed overhead to its home job, destroy the machine. */
 async function endWorker(env: Env, w: WorkerRow, reason: string, endAt = now()): Promise<boolean> {
-  const total = workerCostSoFar(w, endAt);
+  const total = workerCostSoFar(env, w, endAt);
   const overhead = Math.max(0, total - (w.task_cost_usd || 0));
   const res = await env.DB.prepare(
     "UPDATE workers SET status = 'dead', ended_at = ?, end_reason = ?, cost_usd = ? WHERE id = ? AND status NOT IN ('dead')",
@@ -328,11 +339,11 @@ async function liveJobCost(env: Env, jobId: string, spent: number): Promise<numb
   const t = now();
   let live = spent;
   const ws = await env.DB.prepare(
-    "SELECT registered_at, price_hr, task_cost_usd FROM workers WHERE job_id = ? AND status IN ('idle','busy')",
+    "SELECT registered_at, price_hr, provider, task_cost_usd FROM workers WHERE job_id = ? AND status IN ('idle','busy')",
   )
     .bind(jobId)
     .all<any>();
-  for (const w of ws.results) live += Math.max(0, workerCostSoFar(w, t) - (w.task_cost_usd || 0));
+  for (const w of ws.results) live += Math.max(0, workerCostSoFar(env, w, t) - (w.task_cost_usd || 0));
   const leased = await env.DB.prepare(
     `SELECT t.started_at, w.price_hr, w.job_id AS home FROM tasks t JOIN workers w ON w.id = t.lease_worker
      WHERE t.job_id = ? AND t.status = 'leased'`,
@@ -358,7 +369,7 @@ async function getJob(env: Env, id: string): Promise<Response> {
     .all();
   const workers = await env.DB.prepare(
     `SELECT id, pool_id, job_id, provider, instance_id, gpu_name, vram_mb, price_hr, status, registered_at, last_seen,
-            ttl_at, task_cost_usd, cost_usd, ended_at, end_reason, boot_s, optix
+            ttl_at, task_cost_usd, cost_usd, ended_at, end_reason, boot_s, optix, ready_at
      FROM workers WHERE job_id = ? OR id IN (SELECT lease_worker FROM tasks WHERE job_id = ? AND status='leased')`,
   )
     .bind(id, id)
@@ -406,12 +417,7 @@ async function cancelJob(env: Env, id: string): Promise<Response> {
     .bind(id)
     .all<any>();
   for (const p of pending.results) {
-    if (await destroyInstance(env, p.provider, p.instance_id)) {
-      destroyed++;
-      await env.DB.prepare("UPDATE pool_instances SET destroyed_at = ? WHERE provider = ? AND instance_id = ?")
-        .bind(now(), p.provider, p.instance_id)
-        .run();
-    }
+    if (await killUnregistered(env, p.provider, p.instance_id, "job_cancelled")) destroyed++;
   }
   await closeSaladPools(env, id);
   await env.DB.prepare("UPDATE pools SET status = 'closed' WHERE job_id = ?").bind(id).run();
@@ -462,9 +468,9 @@ async function addPoolInstance(req: Request, env: Env, poolId: string): Promise<
   const p = await env.DB.prepare("SELECT provider FROM pools WHERE id = ?").bind(poolId).first<any>();
   if (!p) throw new HttpError(404, "no such pool");
   await env.DB.prepare(
-    "INSERT OR IGNORE INTO pool_instances (provider, instance_id, pool_id, created_at) VALUES (?, ?, ?, ?)",
+    "INSERT OR IGNORE INTO pool_instances (provider, instance_id, pool_id, created_at, host_ref) VALUES (?, ?, ?, ?, ?)",
   )
-    .bind(p.provider, String(b.instance_id), poolId, now())
+    .bind(p.provider, String(b.instance_id), poolId, now(), b.host_ref ? String(b.host_ref) : null)
     .run();
   return json({ ok: true });
 }
@@ -475,6 +481,18 @@ async function patchPool(req: Request, env: Env, poolId: string): Promise<Respon
     await env.DB.prepare("UPDATE pools SET provider_ref = ? WHERE id = ?").bind(b.provider_ref, poolId).run();
   if (b.status === "closed") await env.DB.prepare("UPDATE pools SET status = 'closed' WHERE id = ?").bind(poolId).run();
   return json({ ok: true });
+}
+
+/** Hosts that were too slow to download the image or to boot in the last 7 days: the planner skips them. */
+async function badHosts(env: Env): Promise<Response> {
+  const rows = await env.DB.prepare(
+    `SELECT provider, host_ref, COUNT(*) AS n, MAX(destroyed_at) AS last FROM pool_instances
+     WHERE host_ref IS NOT NULL AND end_reason IN ('slow_pull','slow_boot','launch_timeout') AND destroyed_at > ?
+     GROUP BY provider, host_ref`,
+  )
+    .bind(now() - 7 * 86400)
+    .all<any>();
+  return json({ hosts: rows.results });
 }
 
 async function capacity(env: Env, url: URL): Promise<Response> {
@@ -544,25 +562,28 @@ async function registerWorker(req: Request, env: Env): Promise<Response> {
   const token = `${id}.${randHex(24)}`;
   const t0 = now();
   const instanceId = b.instance_id ? String(b.instance_id) : null;
-  // The provider bills from container start, not from registration: count the boot (Blender install etc.).
+  // The provider bills before registration: Salad and Vast from container start (the image download is not
+  // billed; on Vast the bootstrap's "started" ping marks it), RunPod from the moment of rental.
   let billedFrom = t0 - Math.round(bootS);
-  if (pool.provider === "runpod" && instanceId) {
-    // RunPod most likely bills the image pull too, so count from launch.
-    const inst = await env.DB.prepare("SELECT created_at FROM pool_instances WHERE provider = ? AND instance_id = ?")
+  if (instanceId && pool.provider !== "salad") {
+    const inst = await env.DB.prepare(
+      "SELECT created_at, started_at FROM pool_instances WHERE provider = ? AND instance_id = ?",
+    )
       .bind(pool.provider, instanceId)
       .first<any>();
-    if (inst?.created_at) billedFrom = Math.min(billedFrom, inst.created_at);
+    const from = billingStart(pool.provider, inst);
+    if (from) billedFrom = Math.min(billedFrom, from);
   }
   await env.DB.prepare(
     `INSERT INTO workers (id, token_hash, pool_id, job_id, provider, instance_id, gpu_name, vram_mb, blender_series,
-       price_hr, status, registered_at, last_seen, idle_since, ttl_at, boot_s, optix)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?)`,
+       price_hr, status, registered_at, last_seen, idle_since, ttl_at, boot_s, optix, ready_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       // the market name the planner used (matches jobs.allowed_gpus); nvidia-smi's name is only logged
       id, await sha256(token), poolId, pool.job_id, pool.provider, instanceId, pool.gpu_name || b.gpu_detected || null,
       Number(b.vram_mb || 0), b.blender_series || null, pool.price_hr, billedFrom, t0, t0, t0 + pool.ttl_s,
-      bootS || null, b.optix === undefined || b.optix === null ? null : b.optix ? 1 : 0,
+      bootS || null, b.optix === undefined || b.optix === null ? null : b.optix ? 1 : 0, t0,
     )
     .run();
   // Salad: the launched "instance" is the container group (already recorded); machine ids would only
@@ -592,7 +613,18 @@ async function registerWorker(req: Request, env: Env): Promise<Response> {
  *  matches the provider's bill. Recorded as an already-ended worker row. */
 async function chargeUnregistered(env: Env, pool: any, bootS: number, reason: string, instanceId?: string) {
   const t = now();
-  const cost = (bootS * pool.price_hr) / 3600;
+  if (instanceId && pool.provider !== "salad") {
+    const inst = await env.DB.prepare(
+      "SELECT created_at, started_at FROM pool_instances WHERE provider = ? AND instance_id = ?",
+    )
+      .bind(pool.provider, String(instanceId))
+      .first<any>();
+    const from = billingStart(pool.provider, inst);
+    if (from) bootS = Math.max(bootS, t - from);
+  }
+  // Also what the provider bills after the destroy (it is being destroyed now). On Vast a machine that never
+  // left "Loading" may not pay this; booking it anyway errs on the side of the real bill being lower.
+  const cost = ((bootS + teardownS(env, pool.provider)) * pool.price_hr) / 3600;
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO workers (id, token_hash, pool_id, job_id, provider, instance_id, gpu_name, price_hr, status,
@@ -602,6 +634,70 @@ async function chargeUnregistered(env: Env, pool: any, bootS: number, reason: st
       pool.gpu_name, pool.price_hr, t - Math.round(bootS), t, t, cost, t, reason, bootS),
     env.DB.prepare("UPDATE jobs SET spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?").bind(cost, t, pool.job_id),
   ]);
+}
+
+/** When the provider starts billing a machine. RunPod: at rental (assumed - image download included).
+ *  Vast: at container start - GPU time is not billed while "Loading" (checked against its charges); the
+ *  bootstrap's "started" ping comes a few seconds after that. Salad: handled by the boot time it reports. */
+function billingStart(provider: string, inst: { created_at?: number; started_at?: number } | null): number | null {
+  if (!inst) return null;
+  if (provider === "runpod") return inst.created_at || null;
+  if (provider === "vast") return inst.started_at ? inst.started_at - 5 : null;
+  return null;
+}
+
+/** Prepared Blender package (pkg/<name>/<file> in R2) for booting machines: faster and more predictable than
+ *  blender.org, and Cloudflare does not charge for the download. Needs a valid pool token. */
+async function pkgGet(req: Request, env: Env, path: string): Promise<Response> {
+  const t = bearer(req);
+  const poolId = t.split(".")[0];
+  const pool = poolId ? await env.DB.prepare("SELECT token_hash FROM pools WHERE id = ?").bind(poolId).first<any>() : null;
+  if (!pool || !safeEqual(pool.token_hash, await sha256(t))) throw new HttpError(401, "bad pool token");
+  if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(path)) throw new HttpError(400, "bad package path");
+  return blobIO(req, env, `pkg/${path}`);
+}
+
+/** The bootstrap's first call: the container is running, so the image download is over. */
+async function bootStarted(req: Request, env: Env): Promise<Response> {
+  const t = bearer(req);
+  const poolId = t.split(".")[0];
+  const pool = poolId ? await env.DB.prepare("SELECT * FROM pools WHERE id = ?").bind(poolId).first<any>() : null;
+  if (!pool || !safeEqual(pool.token_hash, await sha256(t))) throw new HttpError(401, "bad pool token");
+  const b = await body<any>(req);
+  const job = await env.DB.prepare("SELECT status FROM jobs WHERE id = ?").bind(pool.job_id).first<any>();
+  if (b.instance_id) {
+    await env.DB.prepare(
+      "UPDATE pool_instances SET started_at = COALESCE(started_at, ?) WHERE provider = ? AND instance_id = ? AND pool_id = ?",
+    )
+      .bind(now(), pool.provider, String(b.instance_id), poolId)
+      .run();
+  }
+  // Job already over: tell the machine to stop instead of paying for the rest of its boot.
+  return json({ ok: true, shutdown: pool.status !== "open" || job?.status !== "active" });
+}
+
+/** Destroy a machine that never became a worker and book what the provider billed for it (once). */
+async function killUnregistered(env: Env, provider: string, instanceId: string, reason: string): Promise<boolean> {
+  if (provider === "local" || provider === "salad") return false;
+  if (!(await destroyInstance(env, provider, instanceId))) return false;
+  await env.DB.prepare(
+    "UPDATE pool_instances SET destroyed_at = ?, end_reason = COALESCE(end_reason, ?) WHERE provider = ? AND instance_id = ?",
+  )
+    .bind(now(), reason, provider, instanceId)
+    .run();
+  const charged = await env.DB.prepare("SELECT 1 FROM workers WHERE provider = ? AND instance_id = ?")
+    .bind(provider, instanceId)
+    .first();
+  if (!charged && (provider === "vast" || provider === "runpod")) {
+    const inst = await env.DB.prepare(
+      "SELECT p.* FROM pool_instances i JOIN pools p ON p.id = i.pool_id WHERE i.provider = ? AND i.instance_id = ?",
+    )
+      .bind(provider, instanceId)
+      .first<any>();
+    // chargeUnregistered works out the billed time from the instance's rental / start time
+    if (inst) await chargeUnregistered(env, inst, 0, reason, instanceId);
+  }
+  return true;
 }
 
 /** A machine whose bootstrap failed asks to be destroyed right away (instead of waiting for the launch timeout). */
@@ -913,29 +1009,36 @@ async function reap(env: Env): Promise<Record<string, unknown>> {
   }
   report.warm_pool_kept = warmKept;
 
-  // 4. Launched machines that never registered.
+  // 4. Launched machines that never registered. A Vast host that is slow to download the image (no "started"
+  //    ping yet) or slow to boot is killed within minutes (time is money once it runs), and machines
+  //    still booting for a job that is already over are killed at once.
   const launchTimeout = num(env.LAUNCH_TIMEOUT_SECONDS, 1500);
-  const stuck = await env.DB.prepare(
-    `SELECT i.provider, i.instance_id, i.pool_id FROM pool_instances i
-     WHERE i.destroyed_at IS NULL AND i.created_at < ? AND i.provider != 'salad'
-       AND NOT EXISTS (SELECT 1 FROM workers w WHERE w.provider = i.provider AND w.instance_id = i.instance_id AND w.status IN ('idle','busy'))`,
+  const pullTimeout = num(env.PULL_TIMEOUT_SECONDS, 180);
+  const bootTimeout = num(env.BOOT_TIMEOUT_SECONDS, 420);
+  const pendingLaunch = await env.DB.prepare(
+    `SELECT i.provider, i.instance_id, i.pool_id, i.created_at, i.started_at,
+            (SELECT status FROM jobs j WHERE j.id = p.job_id) AS job_status,
+            (SELECT w.status FROM workers w WHERE w.provider = i.provider AND w.instance_id = i.instance_id
+              ORDER BY (w.status IN ('idle','busy')) DESC LIMIT 1) AS wstatus
+     FROM pool_instances i JOIN pools p ON p.id = i.pool_id
+     WHERE i.destroyed_at IS NULL AND i.provider NOT IN ('salad','local') AND i.created_at < ?`,
   )
-    .bind(t - launchTimeout)
+    .bind(t - 45)
     .all<any>();
   let stuckKilled = 0;
-  for (const s of stuck.results) {
-    const registeredDead = await env.DB.prepare(
-      "SELECT 1 FROM workers WHERE provider = ? AND instance_id = ? AND status = 'dead'",
-    )
-      .bind(s.provider, s.instance_id)
-      .first();
-    if (s.provider === "local") continue;
-    if (await destroyInstance(env, s.provider, s.instance_id)) {
-      await env.DB.prepare("UPDATE pool_instances SET destroyed_at = ? WHERE provider = ? AND instance_id = ?")
-        .bind(t, s.provider, s.instance_id)
-        .run();
+  for (const s of pendingLaunch.results) {
+    if (s.wstatus === "idle" || s.wstatus === "busy") continue;
+    const age = t - s.created_at;
+    let reason = "";
+    if (s.wstatus === "dead") reason = age > 120 ? "retry_destroy" : ""; // it ended, but the destroy call failed
+    else if (s.job_status !== "active") reason = "job_over";
+    else if (!s.started_at && age > pullTimeout) reason = "slow_pull";
+    else if (s.started_at && t - s.started_at > bootTimeout) reason = "slow_boot";
+    else if (age > launchTimeout) reason = "launch_timeout";
+    if (!reason) continue;
+    if (await killUnregistered(env, s.provider, s.instance_id, reason)) {
       stuckKilled++;
-      if (!registeredDead) await logEvent(env, "launch_timeout", null, s);
+      if (reason !== "retry_destroy") await logEvent(env, "launch_killed", null, { ...s, reason, age });
     }
   }
   report.stuck_launches_killed = stuckKilled;
@@ -1034,6 +1137,8 @@ async function route(req: Request, env: Env): Promise<Response> {
   // worker API
   if (p === "/v1/w/register" && m === "POST") return registerWorker(req, env);
   if (p === "/v1/w/boot_failed" && m === "POST") return bootFailed(req, env);
+  if (p === "/v1/w/started" && m === "POST") return bootStarted(req, env);
+  if (p.startsWith("/v1/w/pkg/") && m === "GET") return pkgGet(req, env, decodeURIComponent(p.slice("/v1/w/pkg/".length)));
   if (p === "/v1/w/lease" && m === "POST") return lease(req, env, origin);
   if (p === "/v1/w/heartbeat" && m === "POST") return heartbeat(req, env);
   if (p === "/v1/w/complete" && m === "POST") return completeTask(req, env);
@@ -1073,6 +1178,7 @@ async function route(req: Request, env: Env): Promise<Response> {
   mm = p.match(/^\/v1\/pools\/([a-z0-9]+)$/);
   if (mm && m === "PATCH") return patchPool(req, env, mm[1]);
   if (p === "/v1/capacity" && m === "GET") return capacity(env, url);
+  if (p === "/v1/bad_hosts" && m === "GET") return badHosts(env);
   if (p === "/v1/spend" && m === "GET") return spend(env, url);
   if (p === "/v1/reap" && m === "POST") return json(await reap(env));
   return fail(404, "not found");

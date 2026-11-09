@@ -48,8 +48,11 @@ class CPClient:
     def create_pool(self, **body) -> dict:
         return self._req("POST", "/v1/pools", json=body)
 
-    def add_pool_instance(self, pool_id: str, instance_id: str) -> dict:
-        return self._req("POST", f"/v1/pools/{pool_id}/instances", json={"instance_id": instance_id})
+    def add_pool_instance(self, pool_id: str, instance_id: str, host_ref: str | None = None) -> dict:
+        return self._req("POST", f"/v1/pools/{pool_id}/instances", json={"instance_id": instance_id, "host_ref": host_ref})
+
+    def bad_hosts(self) -> dict:
+        return self._req("GET", "/v1/bad_hosts")
 
     def patch_pool(self, pool_id: str, **body) -> dict:
         return self._req("PATCH", f"/v1/pools/{pool_id}", json=body)

@@ -1,5 +1,14 @@
-"""Vast.ai marketplace. Per-second billing, no GPU charge while the image downloads ("Loading"),
-and each machine gets a per-instance key so it can destroy itself."""
+"""Vast.ai marketplace. Per-second billing, checked against Vast's own per-instance charges (2026-11-09):
+  * GPU time is billed from container start; not while the image downloads ("Loading"). Disk is billed from
+    rental, but costs next to nothing. Slow hosts are still killed early: waiting for them costs time.
+  * Billing (GPU + disk) goes on for ~3.5 min AFTER the destroy call succeeds (190-230 s on 3 machines).
+    Every machine pays it once, so the planner counts it and prefers fewer machines when that is cheaper.
+Each machine gets a per-instance key so it can destroy itself.
+
+Two kinds of offers:
+  on-demand      fixed price, never taken away.
+  interruptible  you bid; 25-55% cheaper, but a renter paying more (or any on-demand renter) can stop the
+                 machine. The view in progress is then re-rendered elsewhere. Only cheapest/medium use them."""
 from __future__ import annotations
 
 import json
@@ -39,7 +48,7 @@ class VastProvider(Provider):
     def can_launch(self) -> bool:
         return bool(self.cfg.vast_api_key)
 
-    def _query(self, gpu_name: str, disk_gb: int) -> list[dict]:
+    def _query(self, gpu_name: str, disk_gb: int, kind: str = "on-demand") -> list[dict]:
         # The bundles API returns at most 64 offers per query, so we ask once per GPU model.
         # (cuda_max_good is filtered client-side: the server-side filter drops valid RTX 50xx hosts.)
         q = {
@@ -50,9 +59,9 @@ class VastProvider(Provider):
             "reliability2": {"gte": self.cfg.min_reliability},
             "inet_down": {"gte": self.cfg.min_inet_mbps},
             "disk_space": {"gte": disk_gb},
-            "type": "on-demand",
+            "type": kind,                      # "on-demand" | "bid" (interruptible)
             "allocated_storage": disk_gb,
-            "order": [["dph_total", "asc"]],
+            "order": [["min_bid" if kind == "bid" else "dph_total", "asc"]],
             "limit": 64,
         }
         for attempt in range(4):
@@ -77,6 +86,22 @@ class VastProvider(Provider):
         with ThreadPoolExecutor(max_workers=3) as ex:
             for res in ex.map(lambda n: self._query(n, disk_gb), names):
                 rows.extend(res)
+        out = self._offers(rows, min_vram_mb, interruptible=False)
+        if self.cfg.vast_interruptible and self.cfg.allow_interruptible and out:
+            # Interruptible prices for the GPU models that are good value on-demand (saves API calls).
+            best: dict[str, float] = {}
+            for o in out:
+                best[o.gpu_name] = min(best.get(o.gpu_name, 9e9), o.cost_per_work_hr)
+            floor = min(best.values())
+            bid_names = [n for n, c in sorted(best.items(), key=lambda kv: kv[1]) if c <= floor * 2.0][:12]
+            bid_rows: list[dict] = []
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                for res in ex.map(lambda n: self._query(n, disk_gb, "bid"), bid_names):
+                    bid_rows.extend(res)
+            out += self._offers(bid_rows, min_vram_mb, interruptible=True)
+        return out
+
+    def _offers(self, rows: list[dict], min_vram_mb: int, interruptible: bool) -> list[Offer]:
         out: list[Offer] = []
         max_bw = self.cfg.max_bandwidth_usd_per_tb / 1000
         for x in rows:
@@ -93,23 +118,35 @@ class VastProvider(Provider):
             if down_cost > max_bw or up_cost > max_bw:
                 continue
             baked = self.cfg.image_is_baked
+            if interruptible:
+                # bid a little above the current minimum so we are not the first to be outbid
+                bid = round(float(x.get("min_bid") or 0) * self.cfg.vast_bid_margin, 4)
+                if bid <= 0:
+                    continue
+                price = bid + float(x.get("storage_total_cost") or 0)
+            else:
+                bid, price = 0.0, float(x.get("dph_total") or 0)
             out.append(Offer(
                 provider="vast",
-                offer_id=str(x["id"]),
+                offer_id=("bid:" if interruptible else "") + str(x["id"]),
                 gpu_name=name,
                 vram_mb=vram,
-                price_hr=float(x.get("dph_total") or 0),
+                price_hr=price,
                 inet_down_mbps=float(x.get("inet_down") or 100),
                 inet_up_mbps=float(x.get("inet_up") or 50),
                 bw_down_usd_per_gb=down_cost,
                 bw_up_usd_per_gb=up_cost,
                 reliability=float(x.get("reliability2") or x.get("reliability") or 0.9),
-                interruptible=False,
-                boot_unbilled_s=90,                      # image pull is free on Vast
-                boot_billed_s=8 if baked else 70,        # stock image installs Blender on paid time
+                interruptible=interruptible,
+                # image pull: GPU not billed yet (small stock image ~25 s; a 1 GB+ baked image ~120 s)
+                boot_unbilled_s=120 if baked else 25,
+                # paid boot = bootstrap + prepared Blender package (~20 s measured; 45 s assumed until the
+                # first job is measured, then the measured median replaces it)
+                boot_billed_s=8 if baked else 45,
+                teardown_billed_s=self.cfg.vast_teardown_s,
                 available=1,
                 location=str(x.get("geolocation") or ""),
-                extra={"machine_id": x.get("machine_id"), "host_id": x.get("host_id")},
+                extra={"machine_id": x.get("machine_id"), "host_id": x.get("host_id"), "bid": bid},
             ))
         return out
 
@@ -130,7 +167,10 @@ class VastProvider(Provider):
         }
         if spec.image_login:
             body["image_login"] = spec.image_login
-        r = httpx.put(f"{API}/asks/{offer.offer_id}/", json=body, headers=self._headers(), timeout=60)
+        ask_id = offer.offer_id.removeprefix("bid:")
+        if offer.interruptible:
+            body["price"] = offer.extra["bid"]       # interruptible: our bid in $/hour for the machine
+        r = httpx.put(f"{API}/asks/{ask_id}/", json=body, headers=self._headers(), timeout=60)
         if r.status_code in (400, 404, 410) or (r.status_code == 200 and not r.json().get("success")):
             raise OfferGone(f"vast offer {offer.offer_id} not available: {r.text[:300]}")
         r.raise_for_status()

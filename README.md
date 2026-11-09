@@ -27,13 +27,14 @@ its own machines, so nobody waits for a turn.
 | Cost per **work**, not per hour | Every card is scored with Blender Open Data (OptiX). A $0.10/h RTX 5070 Ti at 0.51× a 5090 beats a $0.46/h 5090 on cost; an H100 (0.40×, no RT cores) never wins. |
 | VRAM is a gate only | The scene's VRAM need is estimated (textures from file headers, geometry from the evaluated depsgraph, + framebuffer + 1.4 GB). Any card with enough VRAM is eligible; more VRAM buys nothing. |
 | Parallel = same price | Per-second billing: 20 machines × 3 min = 1 machine × 60 min. The planner fans out until fixed costs (boot, download) start to matter. |
-| Speed ladder, all cost-optimised | `cheapest` (**default**, lowest cost within 8 h, preemptible allowed) · `medium` (cheapest within 60 min) · `fast` (cheapest within 20 min, no preemptible) · `ultrafast` (minimum time; cheapest of the near-fastest plans). Near-ties go to the faster/cheaper side. `deadline_minutes` overrides any mode's limit. |
+| Speed ladder, all cost-optimised | `cheapest` (**default**, lowest cost within 8 h, preemptible allowed) · `medium` (cheapest within 60 min) · `fast` (cheapest within 20 min, no preemptible) · `ultrafast` (minimum time; cheapest of the near-fastest plans). Near-ties: in `cheapest` only plans within 0.5% (+0.5 cent) of the minimum count as the same price; in the other modes 3% (+2 cents). `deadline_minutes` overrides any mode's limit. The planner also tries fleets of a single GPU type (e.g. 2 × RTX 5070 Ti), which mixed fleets used to miss. |
+| Vast interruptible | `cheapest` and `medium` also bid on Vast's interruptible machines (25-55% cheaper; bid = current minimum × `RB_VAST_BID_MARGIN`, 1.15). If one is taken away, the view in progress is re-rendered elsewhere. `fast` and `ultrafast` never use them. |
 | Real speed per provider | Speeds include the GPU backend: Salad's containers can't load OptiX, so Blender runs CUDA there (~0.67× on the same card). The broker learns each provider's backend from finished renders. |
-| Free boot where possible | Vast (image pull) and Salad (allocation, pull, cold start) don't bill boot. The baked image cuts paid boot to ~5 s. |
+| Short paid boot | Vast bills GPU time from container start (not the image download) **and keeps billing ~3.5 min after a machine is destroyed** (measured against its own charges; the planner and the ledger count it, so plans with fewer machines win when that is cheaper). The worker image stays small (python:3.12-slim) and Blender comes from a prepared package served by the control plane: AMD/Intel GPU code and translations stripped, the system libraries bundled (no apt-get), parallel download, gzip. Hosts that take > 3 min to download the image or > 7 min to boot are killed and skipped for 7 days. Each machine's disk is sized to the scene (Vast bills disk by the hour). |
 | Upload once, ever | Files are content-addressed (`assets/<sha256>`); a texture library is uploaded once for all projects. R2 egress is free. |
 | Warm Blender | One machine renders several views of a scene in one Blender process (persistent data: BVH and textures loaded once). |
 | Warm pool | After a job, at most `WARM_POOL_MAX` (2) idle machines wait for the next job from any session; the rest leave immediately. The wait is about one paid boot (~60 s with the stock image, ~10-15 s baked), so waiting never costs more than starting over. |
-| Honest ledger | Cost is counted from container start (boot included), and from launch on RunPod; failed or rejected boots are booked too. |
+| Honest ledger | Cost is counted from the moment of rental on Vast and RunPod, from container start on Salad; failed, rejected, cancelled and killed boots are booked too. |
 | Learns | Measured render seconds and peak VRAM per scene correct the next estimate (calibration.json). |
 
 `uv run render-broker estimate <scene.blend>` (or the `estimate_render` tool) prices all four modes
@@ -44,7 +45,7 @@ against the live market before anything is spent.
 1. **Agent**: idle longer than `linger_s` → `bye` → destroys itself (Vast: per-instance key; RunPod: `runpodctl`; control plane also destroys).
 2. **Agent watchdog**: hard TTL (≈2.5× the planned work) and "control plane unreachable for 3 min" → self-destroy.
 3. **Boot failure**: if bootstrap fails, the machine asks the control plane to destroy it at once.
-4. **Reaper (cron, every minute, in Cloudflare)**: expires leases, ends lost / idle / over-TTL machines, kills launches that never registered, and sweeps every provider for `rb-*` machines it doesn't know. It never touches machines without the `rb-` label.
+4. **Reaper (cron, every minute, in Cloudflare)**: expires leases, ends lost / idle / over-TTL machines, kills launches that never registered (no "started" ping within `PULL_TIMEOUT_SECONDS`, 180 s; not ready `BOOT_TIMEOUT_SECONDS`, 420 s, after starting; or still booting when their job is over), and sweeps every provider for `rb-*` machines it doesn't know. It never touches machines without the `rb-` label.
 5. **Money**: per-job `max_usd` and per-day `MAX_USD_PER_DAY` stop leasing work. The control plane refuses to launch on a provider whose API key it doesn't have, because its reaper couldn't kill those machines. Keep provider balances prepaid with auto-recharge off.
 
 ## Setup
@@ -90,13 +91,22 @@ uv run render-broker market --vram 16    # live cost-per-work ranking
 claude mcp add render-broker -s user -- uv run --directory "<full path to this folder>" render-broker-mcp
 ```
 
-### 5. (Recommended) baked worker image
-Push this folder to a GitHub repo and run the **worker-image** workflow (Actions tab). It builds
-`ghcr.io/<you>/rb-worker:blender-5.2.2`; make the package public and set
-`RB_IMAGE=ghcr.io/<you>/rb-worker:blender-5.2.2` in `.env`. This cuts paid boot from ~60 s to ~5 s
-per machine. The Blender version must match your local Blender (5.2.2 here). To also bake your
-shared asset library into the image (downloaded during the free image pull), run
-`uv run render-broker export-assets --out worker/assets` and rebuild.
+### 5. (Recommended) prepared Blender package
+Machines install Blender at boot. Without a package they download the official tarball from blender.org and
+apt-get its libraries (~4 min of paid time measured on Vast). With the package they download a slimmed
+Blender with its libraries bundled from your control plane. Build it once per Blender version (needs Docker,
+e.g. in WSL), then upload it:
+
+```bash
+bash worker/pack_blender.sh 5.2.2 pkg            # or run the blender-package workflow and download its artifact
+uv run render-broker publish-blender pkg
+```
+
+Machines pick it up automatically (`pkg/blender-<version>-linux-x64-rb1/`); if it is missing they fall back
+to blender.org. The Blender version must match your local Blender.
+
+The baked image (`worker-image` workflow) has Blender inside the image. That only pays off where the image
+download is free and fast; on Vast the 1 GB+ download was slow (12 minutes on one host).
 
 ## Using it from Claude
 
@@ -141,7 +151,10 @@ Keep this folder at a short path on Windows: tools fail beyond the 260-character
 - Salad: OptiX is not available in its containers (Blender error 7804), so renders use CUDA (~0.67×).
   The worker searches for the driver's OptiX library at boot and uses it if found; the result is logged
   in the `worker_registered` event.
-- RunPod probably bills the image pull, so it is the fallback provider.
+- RunPod bills the image pull (assumed), Vast does not, but keeps billing ~3.5 min after each destroy
+  (`RB_VAST_TEARDOWN_S` / `VAST_TEARDOWN_SECONDS`, 210 s). RunPod is the fallback provider.
+- Vast interruptible machines can be taken away by someone paying more; a long `cheapest` job may see a
+  few views re-rendered (they are requeued automatically, at most `MAX_ATTEMPTS` times).
 - Estimates start from a prior (~6 min per 8K panorama at 512 adaptive samples on a 5090) and become accurate after the first render of each scene.
 
 ## Files

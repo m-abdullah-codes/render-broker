@@ -18,6 +18,8 @@ from . import gpus
 
 PRIOR_K = 0.042
 CONST_S = 3.0
+MIN_GLOBAL_WORK_S = 30.0          # renders shorter than this (in RTX 5090 seconds) never move the global prior
+GLOBAL_K_MIN, GLOBAL_K_MAX = 0.005, 0.2
 
 
 def eff_samples(samples: int, adaptive_threshold: float | None) -> float:
@@ -38,6 +40,10 @@ class Calibration:
             self.data = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             self.data = {"global_k": PRIOR_K, "scenes": {}}
+        if not GLOBAL_K_MIN <= float(self.data.get("global_k", PRIOR_K)) <= GLOBAL_K_MAX or not self.data.get("prior_v2"):
+            # prior from before v2 was moved by tiny test renders: start again from the default
+            self.data["global_k"] = PRIOR_K
+            self.data["prior_v2"] = True
 
     def _save(self):
         tmp = self.path.with_suffix(".tmp")
@@ -61,7 +67,7 @@ class Calibration:
         """observations: [{render_s, gpu_name, backend, mp, eff, peak_vram_mb}] from finished views.
         The backend (optix/cuda) matters: a CUDA render is slower on the same card, so it is normalised
         with the CUDA speed and k stays a property of the scene, not of the provider."""
-        ks, peaks = [], []
+        ks, peaks, big = [], [], []
         for o in observations:
             if (o.get("backend") or "optix") == "cpu":
                 continue  # local simulator: says nothing about GPU render time
@@ -70,7 +76,10 @@ class Calibration:
                 if o.get("peak_vram_mb"):
                     peaks.append(int(o["peak_vram_mb"]))
                 continue
-            ks.append(max(0.0, (float(o["render_s"]) * sp - CONST_S)) / (float(o["mp"]) * float(o["eff"])))
+            k = max(0.0, (float(o["render_s"]) * sp - CONST_S)) / (float(o["mp"]) * float(o["eff"]))
+            ks.append(k)
+            if float(o["render_s"]) * sp >= MIN_GLOBAL_WORK_S:
+                big.append(k)
             if o.get("peak_vram_mb"):
                 peaks.append(int(o["peak_vram_mb"]))
         if not ks and not peaks:
@@ -82,8 +91,11 @@ class Calibration:
                 n_old = int(s.get("n", 0))
                 s["k"] = med if not n_old else (s["k"] * min(n_old, 20) + med * len(ks)) / (min(n_old, 20) + len(ks))
                 s["n"] = n_old + len(ks)
+            if big:
+                # Only real renders move the prior for NEW scenes: a 3-second test render is mostly fixed
+                # overhead and once pushed it 8x too high, which made the planner launch extra machines.
                 g = float(self.data.get("global_k", PRIOR_K))
-                self.data["global_k"] = min(0.5, max(0.003, 0.7 * g + 0.3 * med))
+                self.data["global_k"] = min(GLOBAL_K_MAX, max(GLOBAL_K_MIN, 0.7 * g + 0.3 * statistics.median(big)))
             if peaks:
                 s["peak_vram_mb"] = max(int(s.get("peak_vram_mb") or 0), max(peaks))
             self._save()
@@ -107,18 +119,19 @@ class Calibration:
             return None
         return "optix" if hist.count("optix") * 2 >= len(hist) else "cuda"
 
-    # ---- real paid boot time (container start -> ready), per provider and worker image
+    # ---- real paid boot time (start of billing -> ready), per provider and boot profile (image + procedure).
+    # Start of billing: container start on Vast and Salad (the image download is not billed), rental on RunPod.
 
     def record_boot(self, provider: str, image: str, boot_s: float) -> None:
         if not boot_s or boot_s <= 0:
             return
         with self.lock:
-            hist = self.data.setdefault("boots", {}).setdefault(f"{provider}|{image}", [])
+            hist = self.data.setdefault("paid_boots", {}).setdefault(f"{provider}|{image}", [])
             hist.append(round(float(boot_s), 1))
             del hist[:-20]
             self._save()
 
     def boot_estimate(self, provider: str, image: str) -> float | None:
         """Median measured paid boot seconds for this provider + image, None if never measured."""
-        hist = self.data.get("boots", {}).get(f"{provider}|{image}") or []
+        hist = self.data.get("paid_boots", {}).get(f"{provider}|{image}") or []
         return float(statistics.median(hist)) if hist else None

@@ -41,6 +41,7 @@ PRESETS = {
 log = logging.getLogger("render_broker")  # stderr only: stdout belongs to the MCP protocol
 VRAM_OVERHEAD_MB = 1400        # CUDA/OptiX context + kernels
 LAUNCH_GRACE_S = 20 * 60       # a launched machine counts as "coming" for this long
+BOOT_PROFILE = "pkg1"          # bump when the boot procedure changes: learned boot times start again
 
 
 def now() -> int:
@@ -124,8 +125,32 @@ class Broker:
 
     # ------------------------------------------------------------ market
 
-    def offers(self, min_vram_mb: int, max_age_s: float = 60) -> tuple[list[planner.Offer], list[str]]:
-        key = (min_vram_mb // 1024, tuple(self.cfg.providers))
+    def disk_for(self, scene_bytes: int) -> int:
+        """Disk per machine: Blender (~2 GB unpacked) + the scene ~3x (download, unpack, outputs) + headroom.
+        Vast bills disk by the hour, so it is sized to the job instead of a flat 30 GB."""
+        return int(max(self.cfg.disk_gb, -(-(scene_bytes * 3 / 1e9 + 6) // 1)))
+
+    def boot_key(self) -> str:
+        return f"{self.cfg.image}|{BOOT_PROFILE}"
+
+    def _bad_hosts(self) -> set[tuple[str, str]]:
+        """Hosts the control plane killed for a slow image download or boot in the last 7 days."""
+        hit = getattr(self, "_bad_cache", None)
+        if hit and time.time() - hit[0] < 300:
+            return hit[1]
+        bad: set[tuple[str, str]] = set()
+        try:
+            for h in self.cp.bad_hosts().get("hosts", []):
+                bad.add((h["provider"], str(h["host_ref"])))
+        except Exception:
+            pass
+        self._bad_cache = (time.time(), bad)
+        return bad
+
+    def offers(self, min_vram_mb: int, max_age_s: float = 60, disk_gb: int | None = None
+               ) -> tuple[list[planner.Offer], list[str]]:
+        disk_gb = disk_gb or self.cfg.disk_gb
+        key = (min_vram_mb // 1024, disk_gb, tuple(self.cfg.providers))
         hit = self._offer_cache.get(key)
         if hit and time.time() - hit[0] < max_age_s:
             return hit[1], hit[2]
@@ -137,7 +162,7 @@ class Broker:
 
         def one(p):
             try:
-                return p.search(min_vram_mb, self.cfg.disk_gb), None
+                return p.search(min_vram_mb, disk_gb), None
             except Exception as e:
                 return [], f"{p.name}: {type(e).__name__}: {e}"[:300]
 
@@ -146,6 +171,9 @@ class Broker:
                 offers.extend(res)
                 if err:
                     errors.append(err)
+        bad = self._bad_hosts()
+        if bad:
+            offers = [o for o in offers if (o.provider, str(o.extra.get("machine_id"))) not in bad]
         self._apply_backends(offers)
         self._offer_cache[key] = (time.time(), offers, errors)
         return offers, errors
@@ -160,7 +188,7 @@ class Broker:
         for o in offers:
             o.backend = self.backend_for(o.provider)
             if o.provider not in boots:
-                boots[o.provider] = self.calib.boot_estimate(o.provider, self.cfg.image)
+                boots[o.provider] = self.calib.boot_estimate(o.provider, self.boot_key())
             if boots[o.provider]:
                 o.boot_billed_s = boots[o.provider]
 
@@ -281,7 +309,7 @@ class Broker:
         tasks = [planner.TaskEst(v["name"], self.calib.work_s(key, v["mp"], v["eff"])) for v in views]
         vram = self.vram_need_mb(info, views, key)
         dl = self._download_bytes(info)
-        offers, errors = self.offers(vram)
+        offers, errors = self.offers(vram, disk_gb=self.disk_for(dl))
         budget = max_usd or self.cfg.max_usd_per_job
         plans = {}
         for mode in planner.MODES:  # cheapest -> medium -> fast -> ultrafast: the full price/speed ladder
@@ -365,7 +393,7 @@ class Broker:
             self._log(job_id, f"{len(views)} views, needs ~{vram/1024:.1f} GB VRAM; uploading", stage="uploading")
             scene_obj, scene_sha, total_bytes, assets = self._upload(info["prepared"])
 
-            offers, errors = self.offers(vram, max_age_s=30)
+            offers, errors = self.offers(vram, max_age_s=30, disk_gb=self.disk_for(total_bytes))
             tasks = [planner.TaskEst(v["name"], v["work_s"]) for v in views]
             job = self._plan_job(tasks, vram, total_bytes, st["mode"],
                                  st["deadline_minutes"] * 60 if st["deadline_minutes"] else None, st["max_usd"])
@@ -459,7 +487,7 @@ class Broker:
                 deadline_left = max(600, (j.get("deadline_at") or now() + 2700) - now() - 600)
                 budget_left = max(0.0, float(j["max_usd"]) - float(j.get("live_cost_usd", j["spent_usd"])))
                 tasks = [planner.TaskEst(t["name"], float(t["est_work_s"] or 60)) for t in queued]
-                offers, _ = self.offers(need_vram)
+                offers, _ = self.offers(need_vram, disk_gb=self.disk_for(int(j["scene_bytes"] or 0)))
                 job = self._plan_job(tasks, need_vram, int(j["scene_bytes"]), j["mode"], deadline_left, budget_left,
                                      max(1, self.cfg.max_machines - len(alive)))
                 pl = planner.plan(job, offers, self.cfg.min_reliability)
@@ -486,8 +514,9 @@ class Broker:
                     # marketplace offer vanished: try the next cheapest offer for the same GPU
                     p = get_provider(prov, self.cfg)
                     if isinstance(e, p.retryable_launch_errors):
-                        offers, _ = self.offers(need_vram, max_age_s=0)
+                        offers, _ = self.offers(need_vram, max_age_s=0, disk_gb=self.disk_for(int(j["scene_bytes"] or 0)))
                         alts = sorted((o for o in offers if o.provider == prov and o.canonical == offer.canonical
+                                       and o.interruptible == offer.interruptible
                                        and o.offer_id not in used_offers and o.vram_mb >= need_vram
                                        and o.price_hr <= offer.price_hr * 1.25), key=lambda o: o.price_hr)
                         for alt in alts[: 3 * len(ms)]:
@@ -515,7 +544,7 @@ class Broker:
         scene_gb = int(j.get("scene_bytes") or 0) / 1e9
         spec = LaunchSpec(label=pool["label"], image=self.cfg.image, env=env,
                           command=boot_command(self.cfg.cp_url, self.cfg.image_is_baked),
-                          disk_gb=max(self.cfg.disk_gb, int(scene_gb * 3) + 15), image_login=self.cfg.image_login,
+                          disk_gb=self.disk_for(int(j.get("scene_bytes") or 0)), image_login=self.cfg.image_login,
                           memory_mb=int(min(65536, max(16384, scene_gb * 4096 + 12288))), cpus=8)
         prov = get_provider(offer.provider, self.cfg)
         try:
@@ -526,8 +555,9 @@ class Broker:
             except Exception:
                 pass
             raise
+        host = offer.extra.get("machine_id")
         for iid in ids:
-            self.cp.add_pool_instance(pool["pool_id"], iid)
+            self.cp.add_pool_instance(pool["pool_id"], iid, str(host) if host is not None else None)
         if offer.provider == "salad" and ids:
             self.cp.patch_pool(pool["pool_id"], provider_ref=ids[0])
             return count
@@ -642,8 +672,8 @@ class Broker:
         for p in self.cfg.providers:
             out["providers"][p] = "ready" if get_provider(p, self.cfg).can_launch() else "no API key"
         if not self.cfg.image_is_baked:
-            out["tip"] = ("Using a stock image: each machine installs Blender on paid time (~40-70 s, about $0.003). "
-                          "Build the baked image (worker/Dockerfile) and set RB_IMAGE to cut that to ~5 s.")
+            out["tip"] = ("Stock image: each machine installs Blender on paid time. Publish the prepared package "
+                          "(worker/pack_blender.sh + render-broker publish-blender) to keep that short.")
         return out
 
     # ------------------------------------------------------------ supervisor
@@ -699,9 +729,13 @@ class Broker:
         for t in d["tasks"]:  # which backend each provider really gave Blender (e.g. Salad: CUDA, no OptiX)
             if t["status"] == "done" and t.get("provider") and t.get("backend"):
                 self.calib.record_backend(t["provider"], t["backend"].lower())
-        for w in d["workers"]:  # real paid boot per provider with the current worker image
-            if w.get("job_id") == job_id and w.get("boot_s") and w.get("provider") != "local":
-                self.calib.record_boot(w["provider"], self.cfg.image, float(w["boot_s"]))
+        for w in d["workers"]:  # real paid boot per provider (billing start -> ready, image download included)
+            if w.get("job_id") != job_id or w.get("provider") == "local" or w.get("end_reason") in (
+                    "boot_failed", "rejected_after_boot"):
+                continue
+            paid = (w["ready_at"] - w["registered_at"]) if w.get("ready_at") and w.get("registered_at") else w.get("boot_s")
+            if paid:
+                self.calib.record_boot(w["provider"], self.boot_key(), float(paid))
         fetched = None
         if any(t["status"] == "done" for t in d["tasks"]):
             try:

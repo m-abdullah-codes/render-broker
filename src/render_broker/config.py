@@ -118,7 +118,8 @@ class Config:
     image_login: str = field(default_factory=lambda: env("RB_IMAGE_LOGIN"))
     image_is_baked: bool = field(default_factory=lambda: env("RB_IMAGE_BAKED", "auto") == "1"
                                  or (env("RB_IMAGE_BAKED", "auto") == "auto" and "rb-worker" in env("RB_IMAGE", "")))
-    disk_gb: int = field(default_factory=lambda: env_int("RB_DISK_GB", 30))
+    # Disk per machine is sized to the scene (Vast bills disk by the hour). RB_DISK_GB, if set, is the minimum.
+    disk_gb: int = field(default_factory=lambda: env_int("RB_DISK_GB", 10))
     max_usd_per_job: float = field(default_factory=lambda: env_float("RB_MAX_USD_PER_JOB", 5.0))
     max_machines: int = field(default_factory=lambda: env_int("RB_MAX_MACHINES", 40))
     default_mode: str = field(default_factory=lambda: env("RB_DEFAULT_MODE", "cheapest"))
@@ -138,6 +139,13 @@ class Config:
     min_inet_mbps: float = field(default_factory=lambda: env_float("RB_MIN_INET_MBPS", 300))
     max_bandwidth_usd_per_tb: float = field(default_factory=lambda: env_float("RB_MAX_BANDWIDTH_USD_PER_TB", 20))
     allow_interruptible: bool = field(default_factory=lambda: env("RB_ALLOW_INTERRUPTIBLE", "1") == "1")
+    # Vast interruptible (bid) machines for cheapest/medium; bid = current minimum x margin
+    vast_interruptible: bool = field(default_factory=lambda: env("RB_VAST_INTERRUPTIBLE", "1") == "1")
+    vast_bid_margin: float = field(default_factory=lambda: env_float("RB_VAST_BID_MARGIN", 1.15))
+    # Vast keeps billing a machine (GPU + disk) for ~3.5 min after it is destroyed: 190-230 s on all 3
+    # machines checked against Vast's own per-instance charges (2026-11-09). Must match the control plane's
+    # VAST_TEARDOWN_SECONDS.
+    vast_teardown_s: float = field(default_factory=lambda: env_float("RB_VAST_TEARDOWN_S", 210))
     max_samples: int = field(default_factory=lambda: env_int("RB_MAX_SAMPLES", 4096))
     home: Path = field(default_factory=lambda: Path(env("RB_HOME", str(Path.home() / ".render-broker"))).expanduser())
 

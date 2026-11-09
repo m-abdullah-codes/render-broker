@@ -1,6 +1,7 @@
 """Pick GPUs and machine counts for a render job. Pure functions, no I/O.
 
-Cost of one machine  = price/s x (paid boot + scene download + Blender load + its share of the work / speed + linger)
+Cost of one machine  = price/s x (paid boot + scene download + Blender load + its share of the work / speed + linger
+                                  + what the provider still bills after the destroy call: Vast ~3.5 min)
                      + bandwidth fees.
 Wall clock           = free waiting (image pull) + paid boot + download + load + its work / speed.
 
@@ -13,8 +14,9 @@ Modes - a speed ladder; every mode is still cost-optimised:
   medium    lowest cost that finishes within 60 min. Preemptible allowed (with a risk penalty).
   fast      lowest cost that finishes within 20 min. No preemptible machines.
   ultrafast shortest finish time within max_usd; among plans within 10% of the fastest, the cheapest.
-Deadlines are configurable (RB_DEADLINE_MIN_*) or per job. Near-ties always go the other way too:
-a plan within 3% (+2 cents) of the cheapest counts as the same price, and the fastest of those wins.
+Deadlines are configurable (RB_DEADLINE_MIN_*) or per job. Near-ties go the other way too: a plan within
+0.5% (+0.5 cent) of the cheapest (3% +2 cents in the other modes) counts as the same price, and the fastest
+of those wins.
 Old names still work: balanced -> medium, fastest -> ultrafast.
 """
 from __future__ import annotations
@@ -55,8 +57,9 @@ class Offer:
     bw_up_usd_per_gb: float = 0.0
     reliability: float = 1.0
     interruptible: bool = False
-    boot_unbilled_s: float = 60.0   # waiting you do not pay for (image pull on Vast/Salad)
+    boot_unbilled_s: float = 60.0   # waiting you do not pay for (the image pull on Salad and Vast; RunPod bills it)
     boot_billed_s: float = 15.0     # container start + bootstrap you do pay for
+    teardown_billed_s: float = 0.0  # still billed after the destroy call succeeds (Vast: ~210 s, measured)
     available: int = 1              # identical machines obtainable with this offer
     location: str = ""
     extra: dict = field(default_factory=dict)
@@ -193,8 +196,8 @@ def _simulate(machines: list[Offer], job: Job, tasks: list[TaskEst]) -> tuple[li
     for i, o in enumerate(machines):
         if not assigned[i]:
             continue
-        b = billed[i] + job.linger_s
-        up = sum(t.out_bytes for t in assigned[i]) / 1e9 * o.bw_up_usd_per_gb
+        b = billed[i] + job.linger_s + o.teardown_billed_s  # costs money, not wall clock
+        up =sum(t.out_bytes for t in assigned[i]) / 1e9 * o.bw_up_usd_per_gb
         c = o.price_hr / 3600 * b + fixed[i][2] + up
         used.append(Machine(o, [t.name for t in assigned[i]], sum(t.work_s for t in assigned[i]) / o.speed, b, finish[i], c))
         cost += c
@@ -220,19 +223,37 @@ def plan(job: Job, offers: list[Offer], min_reliability: float = 0.0) -> Plan:
 
     def fixed_cost(o: Offer) -> float:
         b, _, bw = _fixed(o, job)
-        return o.price_hr / 3600 * (b + job.linger_s) + bw
+        return o.price_hr / 3600 * (b + job.linger_s + o.teardown_billed_s) + bw
 
     avg_work = sum(t.work_s for t in job.tasks) / len(job.tasks)
-    by_cost = sorted(cands, key=lambda o: (o.cost_per_work_hr * avg_work / 3600 + fixed_cost(o), -o.speed))
+
+    def cost_at(k: float):
+        # rank by the cost of a machine that ends up doing k views: with few machines the boot is spread
+        # over many views, so the per-work rate matters most; with many machines the fixed cost does.
+        return lambda o: (o.cost_per_work_hr * avg_work * k / 3600 + fixed_cost(o), -o.speed)
+
+    by_cost = sorted(cands, key=cost_at(1))
     by_speed = sorted(cands, key=lambda o: (-o.speed, o.price_hr))
     by_finish = sorted(cands, key=lambda o: (_fixed(o, job)[0] + _fixed(o, job)[1] + avg_work / o.speed, o.price_hr))
     orderings = [_expand(by_cost, limit), _expand(by_speed, limit), _expand(by_finish, limit)]
+    for k in sorted({3, 8, 20, len(job.tasks)} - {1}):
+        if k <= len(job.tasks):
+            orderings.append(_expand(sorted(cands, key=cost_at(k)), limit))
     # "fast enough, then cheapest": fleets of near-top-speed cards bought cheapest first
     top = max(o.speed for o in cands)
     for thr in (0.85, 0.65, 0.45):
         fast = [o for o in by_cost if o.speed >= thr * top]
         if fast and len(fast) < len(by_cost):
             orderings.append(_expand(fast, limit) + _expand([o for o in by_cost if o.speed < thr * top], limit))
+    # Fleets of ONE machine type (e.g. "2 x RTX 5070 Ti"): mixed orderings above can miss these, and for the
+    # cheapest plans they are usually the winners. The 12 best types by cost per unit of work are tried.
+    groups: dict[tuple, list[Offer]] = {}
+    for o in cands:
+        groups.setdefault((o.provider, o.canonical, o.extra.get("tier"), o.interruptible, o.backend), []).append(o)
+    ranked = sorted(groups.values(), key=lambda g: min(x.cost_per_work_hr for x in g))[:12]
+    for g in ranked:
+        g = sorted(g, key=lambda o: (o.price_hr, -o.reliability))
+        orderings.append(_expand(g, limit))
 
     # Provider-wide limits (e.g. Salad's org replica quota) apply across all of that provider's offers.
     caps: dict[str, int] = {}
@@ -255,19 +276,27 @@ def plan(job: Job, offers: list[Offer], min_reliability: float = 0.0) -> Plan:
         orderings = [capped(o) for o in orderings]
 
     results: list[tuple[float, float, list[Machine]]] = []
+    seen: set[tuple] = set()
     for order in orderings:
         top_n = min(limit, len(order))
         sizes = sorted(set(range(1, min(12, top_n) + 1)) | set(range(12, top_n + 1, 2)) | {top_n})
         for n in sizes:
+            sig = tuple(sorted(id(o) for o in order[:n]))
+            if sig in seen:
+                continue
+            seen.add(sig)
             used, cost, span = _simulate(order[:n], job, job.tasks)
             results.append((cost, span, used))
 
-    # Ties are judged generously so neither money nor time is wasted for nothing:
-    #  * cost within 3% (+2 cents) of the cheapest counts as "same price" -> take the fastest of those
+    # Near-ties: neither money nor time is wasted for nothing.
+    #  * cheapest mode: within 0.5% (+0.5 cent) of the cheapest counts as "same price" -> fastest of those
+    #  * other modes:   within 3% (+2 cents)
     #  * finish within 10% (+60 s) of the fastest counts as "same time" -> take the cheapest of those
+    rel, absl = (0.005, 0.005) if normalize_mode(job.mode) == "cheapest" else (0.03, 0.02)
+
     def cheapest_then_fast(rs):
         mn = min(r[0] for r in rs)
-        return min((r for r in rs if r[0] <= mn * 1.03 + 0.02), key=lambda r: (r[1], r[0]))
+        return min((r for r in rs if r[0] <= mn * (1 + rel) + absl), key=lambda r: (r[1], r[0]))
 
     def fastest_then_cheap(rs):
         ms = min(r[1] for r in rs)

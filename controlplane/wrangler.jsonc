@@ -24,6 +24,13 @@
     "MAX_USD_PER_DAY": "20",
     "WORKER_LOST_SECONDS": "180",
     "LAUNCH_TIMEOUT_SECONDS": "1500",
+    // Slow Vast hosts: kill a machine whose image download takes > PULL_TIMEOUT (no "started" ping) or whose
+    // boot after that takes > BOOT_TIMEOUT. The host is then skipped for 7 days.
+    "PULL_TIMEOUT_SECONDS": "180",
+    "BOOT_TIMEOUT_SECONDS": "420",
+    // Vast keeps billing ~3.5 min after a destroy (measured 190-230 s); booked on every Vast machine.
+    // Keep equal to the broker's RB_VAST_TEARDOWN_S.
+    "VAST_TEARDOWN_SECONDS": "210",
     "MAX_ATTEMPTS": "3",
     // idle machines kept warm (for linger_s) after their job ends, to catch the next job from any session
     "WARM_POOL_MAX": "2"

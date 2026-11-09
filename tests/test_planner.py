@@ -153,3 +153,72 @@ def test_calibration_learns(tmp_path):
     assert after < before
     assert abs(after - 200 * gpus.speed("RTX 4090")) < 5
     assert c.peak_vram_mb("scene") == 9000
+
+
+def test_cheapest_finds_single_type_fleets():
+    # Many slightly cheaper-to-boot but worse-value machines must not crowd out "2 x best-value card".
+    market = [offer("RTX 5070 Ti", 0.168, 16, oid=f"v{i}") for i in range(4)]
+    for i in range(10):
+        market.append(Offer("salad", f"s{i}", "RTX 5090 (32 GB)", 32 * 1024, 0.25, interruptible=True, available=1,
+                            boot_unbilled_s=300, boot_billed_s=56, backend="cuda"))
+    tasks = [TaskEst(f"pano{i}", 363) for i in range(45)]
+    j = Job(tasks=tasks, vram_need_mb=14 * 1024, scene_bytes=500_000_000, mode="cheapest", deadline_s=480 * 60,
+            max_usd=20, linger_s=60, load_s=22.5)
+    for o in market:
+        if o.provider == "vast":
+            o.boot_unbilled_s, o.boot_billed_s = 0, 293
+    p = planner.plan(j, market)
+    floor = min(planner._simulate([market[0]] * n, j, tasks)[1] for n in (2, 3))
+    assert p.cost <= floor + 1e-9, (p.cost, floor)
+
+
+def test_fast_modes_never_use_interruptible_vast():
+    market = [offer("RTX 4090", 0.37, 24, oid="od"), offer("RTX 4090", 0.17, 24, interruptible=True, oid="bid:1")]
+    for mode in ("fast", "ultrafast"):
+        p = planner.plan(job(mode), market)
+        assert p.machines and not any(m.offer.interruptible for m in p.machines), mode
+    assert any(m.offer.interruptible for m in planner.plan(job("cheapest", deadline_min=600), market).machines)
+
+
+def test_cheapest_tie_rule_is_tight():
+    # a plan 2 cents dearer is not "the same price" in cheapest mode any more
+    a = offer("RTX 5070 Ti", 0.168, 16, oid="a")
+    b = offer("RTX 5090", 0.60, 32, oid="b")
+    p = planner.plan(job("cheapest", deadline_min=600), [a, b])
+    alone = planner._simulate([a], job("cheapest", deadline_min=600), TASKS)[1]
+    assert p.cost <= alone * 1.005 + 0.005
+
+
+def test_tiny_test_renders_do_not_move_the_global_prior(tmp_path):
+    from render_broker.calibration import PRIOR_K
+    c = Calibration(tmp_path / "cal.json")
+    c.record("tiny", [{"render_s": 2.6, "gpu_name": "RTX 5090", "mp": 0.02, "eff": 8}])
+    assert c.data["global_k"] == PRIOR_K
+    c2 = Calibration(tmp_path / "cal2.json")
+    c2.data["global_k"] = 0.35  # polluted by an older version
+    c2._save()
+    assert Calibration(tmp_path / "cal2.json").data["global_k"] == PRIOR_K
+
+
+def test_teardown_tail_costs_money_not_time():
+    # Vast bills ~210 s after each destroy: every machine pays it, but nobody waits for it
+    base = [offer("RTX 5090", 0.46, 32, oid=f"t{i}") for i in range(4)]
+    tail = [offer("RTX 5090", 0.46, 32, oid=f"u{i}") for i in range(4)]
+    for o in tail:
+        o.teardown_billed_s = 210
+    j = job("medium")
+    used0, cost0, span0 = planner._simulate(base, j, TASKS)
+    used1, cost1, span1 = planner._simulate(tail, j, TASKS)
+    assert span1 == span0
+    assert abs((cost1 - cost0) - len(used1) * 210 * 0.46 / 3600) < 1e-9
+
+
+def test_teardown_tail_favours_fewer_machines():
+    def fleet(tail_s):
+        offers = [offer("RTX 5090", 0.46, 32, oid=f"m{i}") for i in range(12)]
+        for o in offers:
+            o.teardown_billed_s = tail_s
+        return planner.plan(job("medium", deadline_min=60), offers)
+    without, with_tail = fleet(0), fleet(210)
+    assert with_tail.feasible and len(with_tail.machines) < len(without.machines)
+    assert with_tail.cost <= without.cost + len(without.machines) * 210 * 0.46 / 3600

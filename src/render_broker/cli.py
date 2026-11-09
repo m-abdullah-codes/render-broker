@@ -67,6 +67,8 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("gen-token")
     lc = sub.add_parser("r2-lifecycle")
     lc.add_argument("--days", type=int, default=14)
+    pb = sub.add_parser("publish-blender", help="upload a package built by worker/pack_blender.sh")
+    pb.add_argument("dir")
     ea = sub.add_parser("export-assets")
     ea.add_argument("--out", default="worker/assets")
     ea.add_argument("--min-uses", type=int, default=1)
@@ -134,6 +136,14 @@ def main(argv: list[str] | None = None) -> None:
 
         R2Storage(cfg).ensure_lifecycle(a.days)
         print(f"R2 lifecycle set: jobs/ expire after {a.days} days, scenes/ after 60 days (assets kept)")
+    elif a.cmd == "publish-blender":
+        d = Path(a.dir)
+        man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        for part in man["parts"]:
+            b.storage.put_file(f"pkg/{man['name']}/{part['name']}", d / part["name"])
+            print(f"uploaded {part['name']} ({part['size']/1e6:.0f} MB)", flush=True)
+        b.storage.put_file(f"pkg/{man['name']}/manifest.json", d / "manifest.json", "application/json")
+        print(f"published {man['name']}: {man['bytes']/1e6:.0f} MB; machines with Blender {man['blender_version']} use it now")
     elif a.cmd == "export-assets":
         idx = json.loads((cfg.home / "uploaded.json").read_text(encoding="utf-8"))
         out = Path(a.out)

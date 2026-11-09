@@ -1,0 +1,26 @@
+name: blender-package
+# Builds the slim Blender package booting machines download from the control plane (worker/pack_blender.sh).
+# Then, on your PC:
+#   gh run download <run id> -n blender-pkg -D pkg
+#   uv run render-broker publish-blender pkg
+on:
+  workflow_dispatch:
+    inputs:
+      blender_version:
+        description: Blender version (must match your local Blender)
+        default: "5.2.2"
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash worker/pack_blender.sh "${{ github.event.inputs.blender_version }}" out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-pkg
+          path: out/
+          retention-days: 1
+          compression-level: 0
