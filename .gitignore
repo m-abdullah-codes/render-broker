@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+controlplane/node_modules/
+controlplane/.wrangler/
+controlplane/.dev.vars
+controlplane/src/generated/
+worker/assets/*
+!worker/assets/.keep
+renders/

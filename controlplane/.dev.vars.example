@@ -1,0 +1,4 @@
+ADMIN_TOKEN=local-test-admin-token
+# shorter timeouts make the local failure tests quick:
+LEASE_SECONDS=20
+WORKER_LOST_SECONDS=30

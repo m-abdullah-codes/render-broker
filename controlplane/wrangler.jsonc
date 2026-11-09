@@ -1,0 +1,38 @@
+{
+  // Render Broker control plane. Deploy with:  npm run deploy
+  // Fill database_id after `npx wrangler d1 create render-broker`.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "render-broker-cp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-01",
+  "build": { "command": "node scripts/embed-agent.mjs", "watch_dir": ["src", "../worker"] },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "render-broker",
+      "database_id": "3efab7a9-320b-4150-a4b7-191aa8f1cb3f",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "render-broker" }],
+  // The reaper. Runs even when every Claude session and your PC are off.
+  "triggers": { "crons": ["* * * * *"] },
+  "vars": {
+    "R2_BUCKET_NAME": "render-broker",
+    "LEASE_SECONDS": "120",
+    "LINGER_SECONDS": "60",
+    "MAX_USD_PER_DAY": "20",
+    "WORKER_LOST_SECONDS": "180",
+    "LAUNCH_TIMEOUT_SECONDS": "1500",
+    "MAX_ATTEMPTS": "3",
+    // idle machines kept warm (for linger_s) after their job ends, to catch the next job from any session
+    "WARM_POOL_MAX": "2"
+  },
+  "observability": { "enabled": true }
+  // Secrets (set with `npx wrangler secret put NAME`):
+  //   ADMIN_TOKEN            required - the MCP uses it
+  //   VAST_API_KEY           so the reaper can kill Vast machines
+  //   RUNPOD_API_KEY         so the reaper can kill RunPod pods
+  //   SALAD_API_KEY, SALAD_ORG, SALAD_PROJECT
+  //   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY   optional: workers then talk to R2 directly
+}
