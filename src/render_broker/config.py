@@ -142,10 +142,10 @@ class Config:
     # Vast interruptible (bid) machines for cheapest/medium; bid = current minimum x margin
     vast_interruptible: bool = field(default_factory=lambda: env("RB_VAST_INTERRUPTIBLE", "1") == "1")
     vast_bid_margin: float = field(default_factory=lambda: env_float("RB_VAST_BID_MARGIN", 1.15))
-    # Vast keeps billing a machine (GPU + disk) for ~3.5 min after it is destroyed: 190-230 s on all 3
-    # machines checked against Vast's own per-instance charges (2026-11-09). Must match the control plane's
-    # VAST_TEARDOWN_SECONDS.
-    vast_teardown_s: float = field(default_factory=lambda: env_float("RB_VAST_TEARDOWN_S", 210))
+    # Seconds Vast still bills after we shut a machine down. Machines are STOPPED (then deleted): billing ended
+    # ~26 s after the stop call; a plain DELETE kept it going 59-227 s (Vast's own per-instance charges,
+    # 2026-11-10). 40 s leaves a margin. Must match the control plane's VAST_TEARDOWN_SECONDS.
+    vast_teardown_s: float = field(default_factory=lambda: env_float("RB_VAST_TEARDOWN_S", 40))
     max_samples: int = field(default_factory=lambda: env_int("RB_MAX_SAMPLES", 4096))
     home: Path = field(default_factory=lambda: Path(env("RB_HOME", str(Path.home() / ".render-broker"))).expanduser())
 

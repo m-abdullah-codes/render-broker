@@ -523,6 +523,26 @@ class Agent:
         self.finish("idle")
 
 
+def vast_stop_self():
+    """STOP this Vast machine (the control plane deletes it once it is down). A stop ends GPU billing ~26 s
+    after the call; a plain DELETE kept it billed 59-227 s (measured against Vast's charges). If the stop is
+    refused, delete instead: never leave the machine running."""
+    url = f"https://console.vast.ai/api/v0/instances/{os.environ['CONTAINER_ID']}/"
+    auth = "Bearer " + os.environ["CONTAINER_API_KEY"]
+    try:
+        req = urllib.request.Request(url, data=json.dumps({"state": "stopped"}).encode(), method="PUT")
+        req.add_header("authorization", auth)
+        req.add_header("content-type", "application/json")
+        body = json.loads(urllib.request.urlopen(req, timeout=30).read() or b"{}")
+        if body.get("success", True):
+            return
+    except Exception as e:
+        log("vast self-stop failed, deleting instead:", e)
+    req = urllib.request.Request(url, method="DELETE")
+    req.add_header("authorization", auth)
+    urllib.request.urlopen(req, timeout=30).read()
+
+
 def self_destroy():
     """Provider-side destroy from inside the machine, as a backup to the control plane's destroy."""
     if NO_DESTROY:
@@ -530,12 +550,8 @@ def self_destroy():
         return
     try:
         if PROVIDER == "vast" and os.environ.get("CONTAINER_API_KEY") and os.environ.get("CONTAINER_ID"):
-            req = urllib.request.Request(
-                f"https://console.vast.ai/api/v0/instances/{os.environ['CONTAINER_ID']}/", method="DELETE"
-            )
-            req.add_header("authorization", "Bearer " + os.environ["CONTAINER_API_KEY"])
-            urllib.request.urlopen(req, timeout=30).read()
-            log("vast self-destroy requested")
+            vast_stop_self()
+            log("vast self-stop requested")
         elif PROVIDER == "runpod" and os.environ.get("RUNPOD_POD_ID") and shutil.which("runpodctl"):
             subprocess.run(["runpodctl", "remove", "pod", os.environ["RUNPOD_POD_ID"]], timeout=60)
             log("runpod self-destroy requested")

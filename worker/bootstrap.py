@@ -64,12 +64,22 @@ def cp_call(path, payload=None, timeout=30):
 
 
 def self_destroy():
-    """Never leave a paid machine running: ask the control plane, and on Vast also do it ourselves."""
+    """Never leave a paid machine running: ask the control plane, and on Vast also do it ourselves.
+    Vast: STOP (GPU billing ends ~26 s later; the control plane deletes the stopped machine), and only if the
+    stop is refused, DELETE (that keeps it billed for 1-4 more minutes)."""
     if os.environ.get("PROVIDER") == "vast" and os.environ.get("CONTAINER_API_KEY"):
-        req = urllib.request.Request(
-            f"https://console.vast.ai/api/v0/instances/{os.environ.get('CONTAINER_ID')}/", method="DELETE"
-        )
-        req.add_header("authorization", "Bearer " + os.environ["CONTAINER_API_KEY"])
+        url = f"https://console.vast.ai/api/v0/instances/{os.environ.get('CONTAINER_ID')}/"
+        auth = "Bearer " + os.environ["CONTAINER_API_KEY"]
+        try:
+            req = urllib.request.Request(url, data=json.dumps({"state": "stopped"}).encode(), method="PUT")
+            req.add_header("authorization", auth)
+            req.add_header("content-type", "application/json")
+            if json.loads(urllib.request.urlopen(req, timeout=30).read() or b"{}").get("success", True):
+                return
+        except Exception:
+            pass
+        req = urllib.request.Request(url, method="DELETE")
+        req.add_header("authorization", auth)
         try:
             urllib.request.urlopen(req, timeout=30).read()
         except Exception:

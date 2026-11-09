@@ -1,7 +1,7 @@
 """Pick GPUs and machine counts for a render job. Pure functions, no I/O.
 
 Cost of one machine  = price/s x (paid boot + scene download + Blender load + its share of the work / speed + linger
-                                  + what the provider still bills after the destroy call: Vast ~3.5 min)
+                                  + what the provider still bills after shutdown: Vast ~30 s)
                      + bandwidth fees.
 Wall clock           = free waiting (image pull) + paid boot + download + load + its work / speed.
 
@@ -59,7 +59,7 @@ class Offer:
     interruptible: bool = False
     boot_unbilled_s: float = 60.0   # waiting you do not pay for (the image pull on Salad and Vast; RunPod bills it)
     boot_billed_s: float = 15.0     # container start + bootstrap you do pay for
-    teardown_billed_s: float = 0.0  # still billed after the destroy call succeeds (Vast: ~210 s, measured)
+    teardown_billed_s: float = 0.0  # still billed after shutdown (Vast, stopped then deleted: ~26 s measured)
     available: int = 1              # identical machines obtainable with this offer
     location: str = ""
     extra: dict = field(default_factory=dict)

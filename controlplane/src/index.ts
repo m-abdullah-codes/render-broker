@@ -10,7 +10,7 @@
 
 import { AwsClient } from "aws4fetch";
 import { AGENT_FILES } from "./generated/agent_files";
-import { destroyInstance, LABEL_PREFIX, listInstances, reaperReady, saladSetReplicas } from "./providers";
+import { destroyInstance, LABEL_PREFIX, listInstances, reaperReady, saladSetReplicas, VAST_DOWN } from "./providers";
 
 export interface Env {
   DB: D1Database;
@@ -210,11 +210,12 @@ async function requireWorker(req: Request, env: Env): Promise<WorkerRow> {
 
 // ---------------------------------------------------------------- accounting
 
-/** Seconds a provider keeps billing after the destroy call succeeds. Vast: 190-230 s (GPU and disk) on all 3
- *  machines checked against its own per-instance charges, 2026-11-09. Every machine pays it once, so live
- *  costs include it before it happens: budget caps then hold against the real bill. */
+/** Seconds a provider keeps billing after we shut a machine down. Vast machines are STOPPED (then deleted):
+ *  billing ended ~26 s after the stop call; a plain DELETE kept it going 59-227 s (Vast's own per-instance
+ *  charges, 2026-11-10). Every machine pays it once, so live costs include it before it happens: budget caps
+ *  then hold against the real bill. */
 function teardownS(env: Env, provider: string): number {
-  return provider === "vast" ? num(env.VAST_TEARDOWN_SECONDS, 210) : 0;
+  return provider === "vast" ? num(env.VAST_TEARDOWN_SECONDS, 40) : 0;
 }
 
 function workerCostSoFar(env: Env, w: { registered_at: number; price_hr: number; provider: string }, at = now()): number {
@@ -679,7 +680,11 @@ async function bootStarted(req: Request, env: Env): Promise<Response> {
 /** Destroy a machine that never became a worker and book what the provider billed for it (once). */
 async function killUnregistered(env: Env, provider: string, instanceId: string, reason: string): Promise<boolean> {
   if (provider === "local" || provider === "salad") return false;
-  if (!(await destroyInstance(env, provider, instanceId))) return false;
+  const st = await env.DB.prepare("SELECT started_at FROM pool_instances WHERE provider = ? AND instance_id = ?")
+    .bind(provider, instanceId)
+    .first<any>();
+  // Still downloading its image (no "started" ping): nothing runs or bills yet, so delete at once.
+  if (!(await destroyInstance(env, provider, instanceId, { hard: !st?.started_at }))) return false;
   await env.DB.prepare(
     "UPDATE pool_instances SET destroyed_at = ?, end_reason = COALESCE(end_reason, ?) WHERE provider = ? AND instance_id = ?",
   )
@@ -1061,6 +1066,7 @@ async function reap(env: Env): Promise<Record<string, unknown>> {
       const pool = await env.DB.prepare("SELECT status, created_at FROM pools WHERE id = ?").bind(poolId).first<any>();
       const age = r.createdAt ? t - r.createdAt : 0;
       let orphan = false;
+      let known: any = null;
       if (provider === "salad") {
         // a group is an orphan once its pool is closed or unknown
         orphan = !pool || pool.status === "closed";
@@ -1078,7 +1084,7 @@ async function reap(env: Env): Promise<Record<string, unknown>> {
         )
           .bind(provider, r.id)
           .first();
-        const known = await env.DB.prepare(
+        known = await env.DB.prepare(
           "SELECT destroyed_at FROM pool_instances WHERE provider = ? AND instance_id = ?",
         )
           .bind(provider, r.id)
@@ -1089,12 +1095,22 @@ async function reap(env: Env): Promise<Record<string, unknown>> {
         else if (pool.status === "closed") orphan = true;
         else orphan = age > launchTimeout || (!known && age > 900);
       }
-      if (orphan && (await destroyInstance(env, provider, r.id))) {
+      if (!orphan) continue;
+      // Vast machines are shut down by STOPPING them (billing ends within ~30 s; see destroyInstance). Here they
+      // are deleted for good once down, or if they ignored the stop for 3 minutes, or never got past loading.
+      const firstAt = Number(known?.destroyed_at || 0);
+      const hard = provider === "vast" &&
+        (VAST_DOWN.has(r.state) || r.state === "loading" || r.state === "created" || (firstAt > 0 && t - firstAt > 180));
+      if (await destroyInstance(env, provider, r.id, { hard })) {
         orphans++;
-        await env.DB.prepare("UPDATE pool_instances SET destroyed_at = ? WHERE provider = ? AND instance_id = ?")
+        await env.DB.prepare(
+          "UPDATE pool_instances SET destroyed_at = COALESCE(destroyed_at, ?) WHERE provider = ? AND instance_id = ?",
+        )
           .bind(t, provider, r.id)
           .run();
-        await logEvent(env, "orphan_destroyed", null, { provider, id: r.id, label: r.label, age });
+        // a machine we already shut down is routine cleanup, not an orphan
+        await logEvent(env, firstAt ? "machine_deleted" : "orphan_destroyed", null,
+          { provider, id: r.id, label: r.label, age, state: r.state, hard });
       }
     }
   }

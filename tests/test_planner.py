@@ -201,7 +201,7 @@ def test_tiny_test_renders_do_not_move_the_global_prior(tmp_path):
 
 
 def test_teardown_tail_costs_money_not_time():
-    # Vast bills ~210 s after each destroy: every machine pays it, but nobody waits for it
+    # billed after shutdown (Vast: ~30 s stopped, 1-4 min on a plain delete): every machine pays it, nobody waits
     base = [offer("RTX 5090", 0.46, 32, oid=f"t{i}") for i in range(4)]
     tail = [offer("RTX 5090", 0.46, 32, oid=f"u{i}") for i in range(4)]
     for o in tail:

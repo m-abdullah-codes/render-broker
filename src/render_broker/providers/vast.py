@@ -1,8 +1,9 @@
 """Vast.ai marketplace. Per-second billing, checked against Vast's own per-instance charges (2026-11-09):
   * GPU time is billed from container start; not while the image downloads ("Loading"). Disk is billed from
     rental, but costs next to nothing. Slow hosts are still killed early: waiting for them costs time.
-  * Billing (GPU + disk) goes on for ~3.5 min AFTER the destroy call succeeds (190-230 s on 3 machines).
-    Every machine pays it once, so the planner counts it and prefers fewer machines when that is cheaper.
+  * Shutdown: a plain DELETE kept the GPU billed 59-227 s after the call (5 machines); STOPPING first ended
+    it ~26 s after the call (2026-11-10). So machines are stopped, and deleted once down (control plane
+    reaper). The planner counts the remaining ~30 s per machine (RB_VAST_TEARDOWN_S).
 Each machine gets a per-instance key so it can destroy itself.
 
 Two kinds of offers:
@@ -177,6 +178,19 @@ class VastProvider(Provider):
         return [str(r.json()["new_contract"])]
 
     def destroy(self, instance_id: str) -> bool:
+        """STOP the machine; the control plane's reaper deletes it once it is down. A stop ends GPU billing
+        ~26 s after the call, a plain DELETE 59-227 s after (measured against Vast's charges, 2026-11-10).
+        If the stop is refused, delete instead."""
+        r = httpx.put(f"{API}/instances/{instance_id}/", json={"state": "stopped"}, headers=self._headers(), timeout=30)
+        if r.status_code == 404:
+            return True
+        if r.status_code == 200:
+            try:
+                ok = r.json().get("success", True)
+            except Exception:
+                ok = True
+            if ok:
+                return True
         r = httpx.delete(f"{API}/instances/{instance_id}/", headers=self._headers(), timeout=30)
         return r.status_code in (200, 204, 404)
 

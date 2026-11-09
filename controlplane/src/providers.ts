@@ -99,15 +99,44 @@ export async function listInstances(env: ProviderEnv, provider: string): Promise
   return [];
 }
 
-/** Destroy one instance. Returns true if the provider accepted (or it was already gone). */
-export async function destroyInstance(env: ProviderEnv, provider: string, id: string): Promise<boolean> {
+/** Vast states in which the machine no longer runs (its GPU billing is over): safe to delete for good. */
+export const VAST_DOWN = new Set(["exited", "stopped", "offline", "inactive"]);
+
+async function vastDelete(env: ProviderEnv, id: string): Promise<boolean> {
+  const r = await fetch(`https://console.vast.ai/api/v0/instances/${encodeURIComponent(id)}/`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${env.VAST_API_KEY}` },
+  });
+  return r.ok || r.status === 404;
+}
+
+/** Shut one instance down so its billing stops. Returns true if the provider accepted (or it was already gone).
+ *
+ *  Vast: STOP, not delete (opts.hard deletes at once). Measured 2026-11-10 against Vast's own per-instance
+ *  charges: after a plain DELETE the GPU stayed billed 59-227 s (5 machines); after a stop it ended ~26 s after
+ *  the call, and deleting the stopped machine added ~5-9 s. The reaper deletes stopped machines on its next
+ *  run (a stopped machine bills only its disk: a fraction of a cent per hour). */
+export async function destroyInstance(
+  env: ProviderEnv,
+  provider: string,
+  id: string,
+  opts: { hard?: boolean } = {},
+): Promise<boolean> {
   try {
     if (provider === "vast" && env.VAST_API_KEY) {
+      if (opts.hard) return await vastDelete(env, id);
       const r = await fetch(`https://console.vast.ai/api/v0/instances/${encodeURIComponent(id)}/`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${env.VAST_API_KEY}` },
+        method: "PUT",
+        headers: { Authorization: `Bearer ${env.VAST_API_KEY}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ state: "stopped" }),
       });
-      return r.ok || r.status === 404;
+      if (r.status === 404) return true;
+      if (r.ok) {
+        const j: any = await r.json().catch(() => ({}));
+        if (j.success !== false) return true;
+      }
+      // stop refused: delete instead (longer billing tail, but never leaves the machine running)
+      return await vastDelete(env, id);
     }
     if (provider === "runpod" && env.RUNPOD_API_KEY) {
       const r = await fetch(`https://rest.runpod.io/v1/pods/${encodeURIComponent(id)}`, {
