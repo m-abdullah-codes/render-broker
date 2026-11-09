@@ -1,0 +1,5 @@
+# Worker files run on Linux GPU hosts: keep Unix line endings everywhere, also on Windows checkouts.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.blend binary
