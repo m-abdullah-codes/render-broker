@@ -275,6 +275,19 @@ function round(x: number, d = 4): number {
   return Math.round(x * f) / f;
 }
 
+/** SQL: the worker in column `col` still holds a leased task. The agent leases its next view as soon as a
+ *  render ends and uploads + completes the previous one in the background, so /complete (and /fail) arrive
+ *  while the next view is already rendering. A worker holding a lease is working: it stays 'busy', and the
+ *  reaper never ends it as idle (it used to be marked idle there and killed linger_s + 90 s later, mid-render). */
+const holdsLease = (col: string) =>
+  `EXISTS (SELECT 1 FROM tasks hl WHERE hl.lease_worker = ${col} AND hl.status = 'leased')`;
+
+/** SQL SET clause for a worker whose own task just ended or that found nothing to lease: idle unless it still
+ *  holds another lease. `idleSince` is the SQL expression for idle_since when it does become idle. */
+const idleUnlessLeased = (idleSince: string) =>
+  `status = CASE WHEN ${holdsLease("workers.id")} THEN 'busy' ELSE 'idle' END,
+   idle_since = CASE WHEN ${holdsLease("workers.id")} THEN NULL ELSE ${idleSince} END`;
+
 async function maybeFinishJob(env: Env, jobId: string) {
   const j = await env.DB.prepare("SELECT status, total_tasks FROM jobs WHERE id = ?").bind(jobId).first<any>();
   if (!j || j.status !== "active") return;
@@ -787,8 +800,9 @@ async function lease(req: Request, env: Env, origin: string): Promise<Response> 
       shutdown: false,
     });
   }
-  // Nothing to do. Mark idle; the agent lingers `linger_s` then says bye.
-  await env.DB.prepare("UPDATE workers SET status = 'idle', idle_since = COALESCE(idle_since, ?) WHERE id = ?")
+  // Nothing to do. Mark idle (unless the previous view is still uploading under its lease); the agent lingers
+  // `linger_s` then says bye.
+  await env.DB.prepare(`UPDATE workers SET ${idleUnlessLeased("COALESCE(idle_since, ?)")} WHERE id = ?`)
     .bind(t, w.id)
     .run();
   const home = await env.DB.prepare("SELECT status FROM jobs WHERE id = ?").bind(w.job_id).first<any>();
@@ -847,8 +861,9 @@ async function completeTask(req: Request, env: Env): Promise<Response> {
     ).bind(t, Number(b.render_s || 0), b.peak_vram_mb ?? null, cost, b.output_key || null, Number(b.output_bytes || 0),
       b.backend ? String(b.backend).slice(0, 16) : null, task.id),
     env.DB.prepare("UPDATE jobs SET spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?").bind(cost, t, task.job_id),
+    // runs after the task row above released its lease: only the worker's OTHER leases (its next view) count
     env.DB.prepare(
-      "UPDATE workers SET status = 'idle', idle_since = ?, task_cost_usd = task_cost_usd + ?, cached_scene = ? WHERE id = ?",
+      `UPDATE workers SET ${idleUnlessLeased("?")}, task_cost_usd = task_cost_usd + ?, cached_scene = ? WHERE id = ?`,
     ).bind(t, cost, b.scene_sha || w.cached_scene, w.id),
   ]);
   await maybeFinishJob(env, task.job_id);
@@ -878,7 +893,8 @@ async function failTask(req: Request, env: Env): Promise<Response> {
          lease_worker = NULL, lease_expires = NULL WHERE id = ?`,
     ).bind(status, minVram, String(b.reason || "error").slice(0, 2000), cost, task.id),
     env.DB.prepare("UPDATE jobs SET spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?").bind(cost, t, task.job_id),
-    env.DB.prepare("UPDATE workers SET status = 'idle', idle_since = ?, task_cost_usd = task_cost_usd + ? WHERE id = ?").bind(
+    // a failed upload is reported from the background while the next view renders: stay busy then
+    env.DB.prepare(`UPDATE workers SET ${idleUnlessLeased("?")}, task_cost_usd = task_cost_usd + ? WHERE id = ?`).bind(
       t, cost, w.id,
     ),
   ]);
@@ -952,18 +968,20 @@ async function reap(env: Env): Promise<Record<string, unknown>> {
   }
   report.leases_expired = expired.results.length;
 
-  // 2. Workers that are lost, past TTL, or idle past linger (backup for their own self-destroy).
+  // 2. Workers that are lost, past TTL, or idle past linger (backup for their own self-destroy). A worker that
+  //    holds a lease is never idle, whatever its status says: it is rendering (heartbeats keep the lease) or
+  //    uploading. A dead machine still goes: its lease expires (step 1) and it stops being seen ("lost").
   const lost = num(env.WORKER_LOST_SECONDS, 180);
   const ws = await env.DB.prepare(
-    `SELECT w.*, p.linger_s FROM workers w JOIN pools p ON p.id = w.pool_id
+    `SELECT w.*, p.linger_s, ${holdsLease("w.id")} AS holds_lease FROM workers w JOIN pools p ON p.id = w.pool_id
      WHERE w.status IN ('idle','busy','exiting')`,
-  ).all<WorkerRow & { linger_s: number }>();
+  ).all<WorkerRow & { linger_s: number; holds_lease: number }>();
   let killed = 0;
   for (const w of ws.results) {
     let reason = "";
     if (w.last_seen < t - lost) reason = "lost";
     else if (t > w.ttl_at + 60) reason = "ttl";
-    else if (w.status === "idle" && w.idle_since && t - w.idle_since > w.linger_s + 90) reason = "idle";
+    else if (w.status === "idle" && !w.holds_lease && w.idle_since && t - w.idle_since > w.linger_s + 90) reason = "idle";
     else if (w.status === "exiting") reason = "exiting";
     if (reason) {
       await endWorker(env, w, `reaper:${reason}`, reason === "lost" ? w.last_seen : t);
@@ -994,9 +1012,10 @@ async function reap(env: Env): Promise<Record<string, unknown>> {
   // Jobs that stopped being active: their idle machines go now - except a small warm pool (WARM_POOL_MAX,
   // the earliest-idle ones, same rule the lease endpoint uses) that may wait out its linger_s for the next
   // job from any session. Linger is sized to about one paid boot, so waiting never costs more than a reboot.
+  // (A machine still holding a lease - e.g. a view of another job - is working, not idle: never part of this.)
   const stale = await env.DB.prepare(
     `SELECT w.*, p.linger_s FROM workers w JOIN jobs j ON j.id = w.job_id JOIN pools p ON p.id = w.pool_id
-     WHERE w.status = 'idle' AND j.status != 'active'
+     WHERE w.status = 'idle' AND j.status != 'active' AND NOT ${holdsLease("w.id")}
        AND NOT EXISTS (SELECT 1 FROM tasks t JOIN jobs j2 ON j2.id = t.job_id
                        WHERE t.status = 'queued' AND j2.status = 'active' AND t.min_vram_mb <= COALESCE(w.vram_mb,0))
      ORDER BY w.idle_since ASC`,

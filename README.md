@@ -32,7 +32,7 @@ its own machines, so nobody waits for a turn.
 | Real speed per provider | Speeds include the GPU backend: Salad's containers can't load OptiX, so Blender runs CUDA there (~0.67× on the same card). The broker learns each provider's backend from finished renders. |
 | Short paid boot | Vast bills GPU time from container start (not the image download). A plain delete kept a machine billed for 1-4 more minutes, so machines are **stopped** first (billing ends ~26 s later) and deleted once down; the planner and the ledger count the remaining ~30 s (all measured against Vast's own per-instance charges). The worker image stays small (python:3.12-slim) and Blender comes from a prepared package served by the control plane: AMD/Intel GPU code and translations stripped, the system libraries bundled (no apt-get), parallel download, gzip. Hosts that take > 3 min to download the image or > 7 min to boot are killed and skipped for 7 days. Each machine's disk is sized to the scene (Vast bills disk by the hour). |
 | Upload once, ever | Files are content-addressed (`assets/<sha256>`); a texture library is uploaded once for all projects. R2 egress is free. |
-| Warm Blender | One machine renders several views of a scene in one Blender process (persistent data: BVH and textures loaded once). |
+| Warm Blender | One machine renders several views of a scene in one Blender process (persistent data: BVH and textures loaded once). A view writes only the render settings that differ, so from the second view on it only switches the camera (a no-op `render.engine` write used to throw the persistent data away). |
 | Warm pool | After a job, at most `WARM_POOL_MAX` (2) idle machines wait for the next job from any session; the rest leave immediately. The wait is about one paid boot (~60 s with the stock image, ~10-15 s baked), so waiting never costs more than starting over. |
 | Honest ledger | Cost is counted from the moment of rental on Vast and RunPod, from container start on Salad; failed, rejected, cancelled and killed boots are booked too. |
 | Learns | Measured render seconds and peak VRAM per scene correct the next estimate (calibration.json). |
@@ -45,7 +45,7 @@ against the live market before anything is spent.
 1. **Agent**: idle longer than `linger_s` → `bye` → destroys itself (Vast: per-instance key; RunPod: `runpodctl`; control plane also destroys).
 2. **Agent watchdog**: hard TTL (≈2.5× the planned work) and "control plane unreachable for 3 min" → self-destroy.
 3. **Boot failure**: if bootstrap fails, the machine asks the control plane to destroy it at once.
-4. **Reaper (cron, every minute, in Cloudflare)**: expires leases, ends lost / idle / over-TTL machines, kills launches that never registered (no "started" ping within `PULL_TIMEOUT_SECONDS`, 180 s; not ready `BOOT_TIMEOUT_SECONDS`, 420 s, after starting; or still booting when their job is over), and sweeps every provider for `rb-*` machines it doesn't know. It never touches machines without the `rb-` label.
+4. **Reaper (cron, every minute, in Cloudflare)**: expires leases, ends lost / idle / over-TTL machines (a machine that holds a lease is never idle: it renders one view while it uploads the previous one), kills launches that never registered (no "started" ping within `PULL_TIMEOUT_SECONDS`, 180 s; not ready `BOOT_TIMEOUT_SECONDS`, 420 s, after starting; or still booting when their job is over), and sweeps every provider for `rb-*` machines it doesn't know. It never touches machines without the `rb-` label.
 5. **Money**: per-job `max_usd` and per-day `MAX_USD_PER_DAY` stop leasing work. The control plane refuses to launch on a provider whose API key it doesn't have, because its reaper couldn't kill those machines. Keep provider balances prepaid with auto-recharge off.
 
 ## Setup
@@ -130,13 +130,32 @@ cd controlplane && cp .dev.vars.example .dev.vars && npm ci
 npx wrangler d1 migrations apply render-broker --local
 npx wrangler dev --local --test-scheduled --port 8787
 # second terminal, repo root:
-blender -b --factory-startup --python tests/make_test_scene.py -- %TEMP%/rb-fixture
-uv run pytest -q
-uv run python tests/e2e_local.py %TEMP%/rb-fixture/test_room.blend      # 2 sessions at once + a killed machine
+blender -b --factory-startup --python tests/make_test_scene.py -- %TEMP%/rb-fixture   # test_room, long_view, views_bench
+uv run pytest -q                                   # planner + render server in headless Blender (persistent data)
+uv run python tests/cp_lease_check.py              # lease / reaper rules against the local control plane (seconds)
+uv run python tests/e2e_local.py %TEMP%/rb-fixture/test_room.blend      # A-D, ~12 min; --only c,d picks some
 uv run python tests/mcp_stdio_check.py %TEMP%/rb-fixture/test_room.blend  # the MCP tools over stdio
 ```
+The end-to-end checks: (A) 2 sessions at once, (B) a machine killed mid-render, (C) a 170 s view right after
+another view on the same machine is not reaped, (D) from the second view on, a view only switches the camera.
 Keep this folder at a short path on Windows: tools fail beyond the 260-character path limit
 (`workerd.exe`, `cryptography` DLLs).
+
+## Deploying an update
+
+Machines download `agent.py`, `render_server.py` and `bootstrap.py` from the control plane when they boot
+(`wrangler deploy` embeds them from `worker/`), so a control-plane deploy also ships worker changes; the worker
+image and the Blender package only need a rebuild when the Dockerfile or `pack_blender.sh` change.
+```bash
+cd controlplane
+npm run typecheck
+npx wrangler d1 migrations list render-broker --remote   # only if migrations/ changed: then npm run migrate:remote
+npm run deploy
+cd .. && uv run render-broker health                      # ready, problems: []
+```
+A deploy does not interrupt running jobs: requests in flight finish on the old version, machines that are
+already up keep their agent files and talk to the new control plane, new machines boot with the new files.
+The MCP servers only need a restart when `src/render_broker/` changes (restart the Claude sessions that use it).
 
 ## Limits
 
