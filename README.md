@@ -104,7 +104,8 @@ Render Broker is a standard local (stdio) MCP server. Whatever the agent, the co
 uvx --from render-broker render-broker-mcp
 ```
 It reads `.render-broker/.env` in your home folder. To run your own copy of the code instead, use
-`uv run --directory "<full path to this folder>" render-broker-mcp`.
+`uv run --directory "<full path to this folder>" python -m render_broker.server`. (On Windows,
+`render-broker-mcp` can't be updated while a session has it open, and new sessions then fail to start.)
 
 **Claude Code**
 ```bash
