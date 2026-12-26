@@ -43,6 +43,8 @@ FORCE_CPU = os.environ.get("RB_FORCE_CPU") == "1"
 NO_DESTROY = os.environ.get("RB_NO_DESTROY") == "1"
 CP_LOST_S = int(os.environ.get("RB_CP_LOST_S", "180"))
 OOM_RE = re.compile(r"out of (gpu )?memory|CUDA_ERROR_OUT_OF_MEMORY|OPTIX_ERROR_.*ALLOC|cuMemAlloc", re.I)
+# One "failed to load." is only a warning (Blender tries again); these two mean it goes on without the file.
+LOST_RE = re.compile(r"Failed to load \d+ image file|Image file .+ does not exist", re.I)
 SAMPLE_RE = re.compile(r"Sample (\d+)/(\d+)")
 TILE_RE = re.compile(r"Rendered (\d+)/(\d+) Tiles")
 
@@ -59,6 +61,11 @@ urllib.request.install_opener(_opener)
 
 class Shutdown(Exception):
     pass
+
+
+class FilesMissing(RuntimeError):
+    """The scene cannot be rendered as it should look on this machine. Such a picture must never count as done
+    (23 Dec 2026: a plant came back pink, a wall without its relief, both counted as finished)."""
 
 
 # ------------------------------------------------------------------ HTTP
@@ -177,6 +184,24 @@ def optix_loadable() -> bool:
         return False
 
 
+def host_memory() -> tuple[int, int] | None:
+    """(peak MB, limit MB) of this container from cgroup v2 or v1; limit 0 when unlimited. None when unreadable."""
+    def rd(*paths):
+        for p in paths:
+            try:
+                v = open(p).read().strip()
+                return 0 if v == "max" else int(v)
+            except Exception:
+                continue
+        return None
+    peak = rd("/sys/fs/cgroup/memory.peak", "/sys/fs/cgroup/memory/memory.max_usage_in_bytes")
+    lim = rd("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    if peak is None:
+        return None
+    lim = 0 if (lim is None or lim > 1 << 50) else lim
+    return peak // 2**20, lim // 2**20
+
+
 class VramSampler(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
@@ -204,9 +229,10 @@ class VramSampler(threading.Thread):
 class BlenderServer:
     """A Blender process with one scene loaded; renders many views without reloading (persistent data)."""
 
-    def __init__(self, blend_path: str, scene_sha: str):
-        self.scene_sha = scene_sha
-        self.lines = collections.deque(maxlen=400)
+    def __init__(self, blend_path: str, scene_tag: str):
+        self.scene_tag = scene_tag        # which .blend with which files (the control plane's name for it)
+        self.lost = ""                    # Blender's own words about a file it could not load; stays for this process,
+        self.lines = collections.deque(maxlen=400)    # because Blender goes on without the file for all later pictures
         self.msgs: "queue.Queue[dict]" = queue.Queue()
         self.progress = 0.0
         self.oom = False
@@ -227,6 +253,7 @@ class BlenderServer:
         ready = self.wait_msg(lambda m: m.get("event") == "ready", timeout=900)
         if not ready:
             raise RuntimeError("blender did not become ready:\n" + self.tail())
+        self.missing = ready.get("missing") or []
         self.devices = ready.get("devices")
         self.backend = str(ready.get("backend") or "").lower()
         log("blender ready, backend:", self.backend, "devices:", self.devices)
@@ -243,6 +270,8 @@ class BlenderServer:
             self.lines.append(line)
             if OOM_RE.search(line):
                 self.oom = True
+            if LOST_RE.search(line):
+                self.lost = line.strip()[:300]
             m = SAMPLE_RE.search(line)
             t = TILE_RE.search(line)
             if m and int(m.group(2)):
@@ -278,7 +307,19 @@ class BlenderServer:
         self.proc.stdin.flush()  # type: ignore[union-attr]
         res = self.wait_msg(lambda m: m.get("id") == task_id, timeout=timeout)
         if res is None:
-            return {"ok": False, "error": "blender exited or timed out", "oom": self.oom}
+            rc = self.proc.poll()
+            mem = host_memory()
+            if rc is None:
+                why = f"blender timed out after {int(timeout)} s"
+            elif rc in (-9, 137):
+                why = "blender was killed (SIGKILL): most likely the container's RAM limit"
+            else:
+                why = f"blender exited with code {rc}"
+            if mem:
+                why += f" [host RAM peak {mem[0]/1024:.1f} of {mem[1]/1024:.1f} GB]" if mem[1] else f" [host RAM peak {mem[0]/1024:.1f} GB]"
+            tail = " | ".join(l.strip() for l in self.tail(6).splitlines() if l.strip())[-300:]
+            return {"ok": False, "error": why + (f" · last output: {tail}" if tail else ""), "oom": self.oom,
+                    "host_oom": rc in (-9, 137)}
         res["oom"] = bool(res.get("oom")) or self.oom
         return res
 
@@ -304,6 +345,8 @@ class Agent:
         self.uploads = ThreadPoolExecutor(max_workers=2)
         self.pending: list = []
         self.cfg: dict = {}
+        self.refused = 0                  # pictures this machine could not render because files were missing
+        self.on_disk: dict[str, str] = {}  # file -> checksum of what we have put there
         self.blend_dir = os.path.join(WORK_DIR, "blend")
         os.makedirs(self.blend_dir, exist_ok=True)
 
@@ -336,6 +379,7 @@ class Agent:
             "/v1/w/register",
             {"instance_id": self.instance_id(), "gpu_detected": self.gpu_name, "vram_mb": self.vram_mb,
              "blender_series": series, "boot_s": boot_s, "optix": optix_loadable(),
+             "ram_mb": (host_memory() or (0, 0))[1],
              "optix_diag": os.environ.get("RB_OPTIX_DIAG", "")[:300]},
             token=POOL_TOKEN,
         )
@@ -398,27 +442,63 @@ class Agent:
     # ---- scene cache
 
     def ensure_scene(self, task: dict) -> str:
+        """The scene and every file it needs, complete. The files are looked at for every new scene, and the .blend gets its
+        name only when all of them are here: with the .blend there and one failed file, a machine used to render on without it."""
         sc = task["scene"]
         path = os.path.join(self.blend_dir, sc["sha"] + ".blend")
-        if not os.path.exists(path):
-            if not sc.get("url"):
-                raise RuntimeError("scene not cached and no URL given")
-            t0 = time.time()
-            jobs = [(a["url"], os.path.join(self.blend_dir, a["rel"]), a.get("sha")) for a in task.get("assets", [])]
-            jobs = [j for j in jobs if not os.path.exists(j[1])]
+        t0, todo = time.time(), []
+        for a in task.get("assets") or []:
+            dest = os.path.join(self.blend_dir, a["rel"])
+            # the same name may stand for new content: a changed texture keeps its name in the .blend
+            known = self.on_disk.get(dest) == (a.get("sha") or a["key"])
+            if not (known and os.path.exists(dest) and os.path.getsize(dest) == int(a.get("size") or os.path.getsize(dest))):
+                todo.append((a, dest))
+
+        def get(item) -> int:
+            a, dest = item
+            n = http_download(a["url"], dest, a.get("sha"))
+            if a.get("size") and n != int(a["size"]):
+                raise FilesMissing(f"{a['rel']}: {n} of {a['size']} bytes")
+            self.on_disk[dest] = a.get("sha") or a["key"]
+            return n
+
+        try:
             with ThreadPoolExecutor(max_workers=8) as ex:
-                futs = [ex.submit(http_download, sc["url"], path, sc["sha"])]
-                futs += [ex.submit(http_download, u, d, s) for (u, d, s) in jobs]
-                total = sum(f.result() for f in futs)
-            log(f"downloaded scene + {len(jobs)} assets, {total/1e6:.1f} MB in {time.time()-t0:.1f}s")
+                blend = None
+                if not os.path.exists(path):
+                    if not sc.get("url"):
+                        raise RuntimeError("scene not cached and no URL given")
+                    blend = ex.submit(http_download, sc["url"], path + ".new", sc["sha"])
+                total = sum(ex.map(get, todo))
+                if blend:
+                    total += blend.result()
+                    os.replace(path + ".new", path)
+        except FilesMissing:
+            raise
+        except Exception as e:
+            raise FilesMissing(f"scene files could not be loaded: {e}") from e
+        if total:
+            log(f"downloaded scene + {len(todo)} assets, {total/1e6:.1f} MB in {time.time()-t0:.1f}s")
         return path
 
-    def ensure_blender(self, path: str, sha: str):
-        if self.blender and self.blender.alive() and self.blender.scene_sha == sha:
+    def ensure_blender(self, path: str, tag: str):
+        if self.blender and self.blender.alive() and self.blender.scene_tag == tag:
             return
         if self.blender:
             self.blender.kill()
-        self.blender = BlenderServer(path, sha)
+        self.blender = BlenderServer(path, tag)
+
+    def check_files(self, task: dict):
+        """No picture without all its files, unless the job was submitted with files missing on purpose."""
+        b = self.blender
+        if not b or task["params"].get("allow_missing"):
+            return
+        missing = [m for m in b.missing if m.replace("\\", "/").startswith("//assets/")]     # what the job has sent
+        if missing or b.lost:
+            what = b.lost or f"{len(missing)} file(s) missing: {', '.join(missing[:3])}"
+            b.kill()
+            b.scene_tag = ""              # the next picture starts a new Blender, which loads every file again
+            raise FilesMissing(what)
 
     # ---- one task
 
@@ -432,12 +512,20 @@ class Agent:
         os.makedirs(out_dir, exist_ok=True)
         try:
             path = self.ensure_scene(task)
-            self.ensure_blender(path, task["scene"]["sha"])
+            self.ensure_blender(path, task["scene"].get("tag") or task["scene"]["sha"])
             assert self.blender
+            self.check_files(task)
             budget = max(600.0, self.cfg["ttl_at"] - time.time())
             res = self.blender.render(tid, task["params"], os.path.join(out_dir, tid), timeout=budget)
+            if res.get("ok"):
+                self.check_files(task)    # files that could not be read show up only while rendering
+                self.refused = 0
         except Shutdown:
             raise
+        except FilesMissing as e:
+            self.refused += 1
+            res = {"ok": False, "error": f"refused, {e}"}
+            log(res["error"])
         except Exception as e:
             res = {"ok": False, "error": f"{type(e).__name__}: {e}", "oom": bool(self.blender and self.blender.oom)}
             traceback.print_exc()
@@ -455,6 +543,10 @@ class Agent:
             fut = self.uploads.submit(self._upload_and_complete, task, res, peak, log_text)
             self.pending.append(fut)
         self.current_task = None
+        if self.refused >= 2:             # not the scene's fault twice in a row on a good machine: this one goes
+            for f in self.pending:
+                f.result()
+            self.hard_stop("bad_files")
 
     def _upload_and_complete(self, task: dict, res: dict, peak, log_text: str):
         try:
@@ -471,8 +563,9 @@ class Agent:
                     "peak_vram_mb": peak,
                     "output_key": task["output"]["key"],
                     "output_bytes": n,
-                    "scene_sha": task["scene"]["sha"],
+                    "scene_sha": task["scene"].get("tag") or task["scene"]["sha"],
                     "backend": str(res.get("backend") or "").lower() or None,
+                    "denoiser": res.get("denoiser"),
                 },
             )
             log(f"done {task['task_id']} in {res.get('render_s', 0):.1f}s, {n/1e6:.1f} MB, peak VRAM {peak} MB")
@@ -502,7 +595,7 @@ class Agent:
         idle_since = time.time()
         linger = float(self.cfg.get("linger_s", 60))
         while not self.stop.is_set():
-            cached = self.blender.scene_sha if (self.blender and self.blender.alive()) else None
+            cached = self.blender.scene_tag if (self.blender and self.blender.alive()) else None
             r = self.cp.call("/v1/w/lease", {"cached_scene": cached})
             task = r.get("task")
             if task:

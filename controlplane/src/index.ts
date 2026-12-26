@@ -179,6 +179,7 @@ function requireAdmin(req: Request, env: Env) {
 
 interface WorkerRow {
   id: string;
+  ram_mb?: number; // container RAM limit (0/undefined = unknown)
   token_hash: string;
   pool_id: string;
   job_id: string;
@@ -336,11 +337,12 @@ async function createJob(req: Request, env: Env): Promise<Response> {
   b.tasks.forEach((task: any, i: number) => {
     stmts.push(
       env.DB.prepare(
-        `INSERT INTO tasks (id, job_id, idx, name, params, status, min_vram_mb, est_work_s)
-         VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)`,
+        `INSERT INTO tasks (id, job_id, idx, name, params, status, min_vram_mb, est_work_s, min_ram_mb)
+         VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
       ).bind(
         `${id}-${i}`, id, i, String(task.name || `view${i}`), JSON.stringify(task.params || {}),
         Number(task.min_vram_mb ?? b.min_vram_mb ?? 0), Number(task.est_work_s || 0),
+        Number(task.min_ram_mb ?? b.min_ram_mb ?? 0),
       ),
     );
   });
@@ -352,12 +354,17 @@ async function createJob(req: Request, env: Env): Promise<Response> {
 async function liveJobCost(env: Env, jobId: string, spent: number): Promise<number> {
   const t = now();
   let live = spent;
+  // away_s: this job's machine is working on another job's picture right now; that job shows (and pays) this time
   const ws = await env.DB.prepare(
-    "SELECT registered_at, price_hr, provider, task_cost_usd FROM workers WHERE job_id = ? AND status IN ('idle','busy')",
+    `SELECT w.registered_at, w.price_hr, w.provider, w.task_cost_usd,
+            (SELECT COALESCE(SUM(? - x.started_at), 0) FROM tasks x
+              WHERE x.lease_worker = w.id AND x.status = 'leased' AND x.job_id != w.job_id) AS away_s
+     FROM workers w WHERE w.job_id = ? AND w.status IN ('idle','busy')`,
   )
-    .bind(jobId)
+    .bind(t, jobId)
     .all<any>();
-  for (const w of ws.results) live += Math.max(0, workerCostSoFar(env, w, t) - (w.task_cost_usd || 0));
+  for (const w of ws.results)
+    live += Math.max(0, workerCostSoFar(env, w, t) - (w.task_cost_usd || 0) - ((w.away_s || 0) * w.price_hr) / 3600);
   const leased = await env.DB.prepare(
     `SELECT t.started_at, w.price_hr, w.job_id AS home FROM tasks t JOIN workers w ON w.id = t.lease_worker
      WHERE t.job_id = ? AND t.status = 'leased'`,
@@ -376,14 +383,14 @@ async function getJob(env: Env, id: string): Promise<Response> {
   if (!j) return fail(404, "no such job");
   const tasks = await env.DB.prepare(
     `SELECT id, idx, name, status, attempts, min_vram_mb, est_work_s, started_at, finished_at, render_s,
-            peak_vram_mb, gpu_name, provider, backend, cost_usd, output_key, output_bytes, error, lease_worker
+            peak_vram_mb, gpu_name, provider, backend, denoiser, lost, cost_usd, output_key, output_bytes, error, lease_worker
      FROM tasks WHERE job_id = ? ORDER BY idx`,
   )
     .bind(id)
     .all();
   const workers = await env.DB.prepare(
     `SELECT id, pool_id, job_id, provider, instance_id, gpu_name, vram_mb, price_hr, status, registered_at, last_seen,
-            ttl_at, task_cost_usd, cost_usd, ended_at, end_reason, boot_s, optix, ready_at
+            ttl_at, task_cost_usd, cost_usd, ended_at, end_reason, boot_s, optix, ready_at, cached_scene
      FROM workers WHERE job_id = ? OR id IN (SELECT lease_worker FROM tasks WHERE job_id = ? AND status='leased')`,
   )
     .bind(id, id)
@@ -497,11 +504,12 @@ async function patchPool(req: Request, env: Env, poolId: string): Promise<Respon
   return json({ ok: true });
 }
 
-/** Hosts that were too slow to download the image or to boot in the last 7 days: the planner skips them. */
+/** Hosts of the last 7 days that were too slow to download the image or to boot, or could not get a scene's files:
+ *  the planner skips them. */
 async function badHosts(env: Env): Promise<Response> {
   const rows = await env.DB.prepare(
     `SELECT provider, host_ref, COUNT(*) AS n, MAX(destroyed_at) AS last FROM pool_instances
-     WHERE host_ref IS NOT NULL AND end_reason IN ('slow_pull','slow_boot','launch_timeout') AND destroyed_at > ?
+     WHERE host_ref IS NOT NULL AND end_reason IN ('slow_pull','slow_boot','launch_timeout','bad_files') AND destroyed_at > ?
      GROUP BY provider, host_ref`,
   )
     .bind(now() - 7 * 86400)
@@ -590,14 +598,15 @@ async function registerWorker(req: Request, env: Env): Promise<Response> {
   }
   await env.DB.prepare(
     `INSERT INTO workers (id, token_hash, pool_id, job_id, provider, instance_id, gpu_name, vram_mb, blender_series,
-       price_hr, status, registered_at, last_seen, idle_since, ttl_at, boot_s, optix, ready_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?)`,
+       price_hr, status, registered_at, last_seen, idle_since, ttl_at, boot_s, optix, ready_at, ram_mb)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       // the market name the planner used (matches jobs.allowed_gpus); nvidia-smi's name is only logged
       id, await sha256(token), poolId, pool.job_id, pool.provider, instanceId, pool.gpu_name || b.gpu_detected || null,
       Number(b.vram_mb || 0), b.blender_series || null, pool.price_hr, billedFrom, t0, t0, t0 + pool.ttl_s,
       bootS || null, b.optix === undefined || b.optix === null ? null : b.optix ? 1 : 0, t0,
+      Math.max(0, Math.floor(Number(b.ram_mb || 0))),
     )
     .run();
   // Salad: the launched "instance" is the container group (already recorded); machine ids would only
@@ -741,6 +750,12 @@ async function bootFailed(req: Request, env: Env): Promise<Response> {
   return json({ destroyed });
 }
 
+/** What a machine has loaded: the .blend and the content of its files. With only the .blend's checksum a machine kept an
+ *  old texture when a new job sent the same .blend with a changed one. */
+async function sceneTag(job: { scene_sha: string; assets: string | null }): Promise<string> {
+  return `${job.scene_sha}:${(await sha256(job.assets || "[]")).slice(0, 12)}`;
+}
+
 async function lease(req: Request, env: Env, origin: string): Promise<Response> {
   const w = await requireWorker(req, env);
   const b = await body<any>(req);
@@ -751,6 +766,7 @@ async function lease(req: Request, env: Env, origin: string): Promise<Response> 
   if ((await spentToday(env)) >= num(env.MAX_USD_PER_DAY, 20)) {
     return json({ task: null, shutdown: true, reason: "daily budget reached" });
   }
+  const cached: string = (b.cached_scene === undefined ? w.cached_scene : b.cached_scene) || "";
   const leaseS = num(env.LEASE_SECONDS, 120);
   const vram = w.vram_mb || 0;
   const gpuQuoted = JSON.stringify(w.gpu_name || "");
@@ -759,13 +775,15 @@ async function lease(req: Request, env: Env, origin: string): Promise<Response> 
       `SELECT t.id, t.job_id, t.idx, t.name, t.params, j.scene_key, j.scene_sha, j.scene_bytes, j.assets
        FROM tasks t JOIN jobs j ON j.id = t.job_id
        WHERE t.status = 'queued' AND j.status = 'active' AND t.min_vram_mb <= ?
+         AND (? = 0 OR t.min_ram_mb = 0 OR t.min_ram_mb <= ?)
          AND (? IS NULL OR j.blender_series = ?)
          AND (j.allowed_gpus IS NULL OR instr(j.allowed_gpus, ?) > 0)
          AND j.spent_usd < j.max_usd
-       ORDER BY (t.job_id = ?) DESC, (j.scene_sha = ?) DESC, j.created_at ASC, t.idx ASC
+       ORDER BY (t.job_id = ?) DESC, (t.lost > 0) ASC, (j.scene_sha = ?) DESC, j.created_at ASC, t.lost ASC, t.idx ASC
        LIMIT 1`,
     )
-      .bind(vram, w.blender_series, w.blender_series, gpuQuoted, w.job_id, w.cached_scene || "")
+      .bind(vram, Number(w.ram_mb || 0), Number(w.ram_mb || 0), w.blender_series, w.blender_series, gpuQuoted, w.job_id,
+            cached.split(":")[0])
       .first<any>();
     if (!cand) break;
     const upd = await env.DB.prepare(
@@ -782,7 +800,8 @@ async function lease(req: Request, env: Env, origin: string): Promise<Response> 
     const logKey = `jobs/${cand.job_id}/logs/${cand.id}.txt`;
     const urlTtl = Math.max(3600, w.ttl_at - t + 600);
     const assets = JSON.parse(cand.assets || "[]") as { key: string; rel: string; size: number; sha?: string }[];
-    const sameScene = w.cached_scene === cand.scene_sha;
+    const tag = await sceneTag(cand);
+    const sameScene = cached === tag;
     return json({
       task: {
         task_id: cand.id,
@@ -790,7 +809,7 @@ async function lease(req: Request, env: Env, origin: string): Promise<Response> 
         name: cand.name,
         params,
         lease_expires: t + leaseS,
-        scene: { key: cand.scene_key, sha: cand.scene_sha, bytes: cand.scene_bytes, url: sameScene ? null : await blobUrl(env, origin, "GET", cand.scene_key, urlTtl) },
+        scene: { key: cand.scene_key, sha: cand.scene_sha, tag, bytes: cand.scene_bytes, url: sameScene ? null : await blobUrl(env, origin, "GET", cand.scene_key, urlTtl) },
         assets: sameScene
           ? []
           : await Promise.all(assets.map(async (a) => ({ ...a, url: await blobUrl(env, origin, "GET", a.key, urlTtl) }))),
@@ -857,9 +876,10 @@ async function completeTask(req: Request, env: Env): Promise<Response> {
   await env.DB.batch([
     env.DB.prepare(
       `UPDATE tasks SET status = 'done', finished_at = ?, render_s = ?, peak_vram_mb = ?, cost_usd = ?, output_key = ?,
-         output_bytes = ?, backend = ?, lease_worker = NULL, lease_expires = NULL, error = NULL WHERE id = ?`,
+         output_bytes = ?, backend = ?, denoiser = ?, lease_worker = NULL, lease_expires = NULL, error = NULL WHERE id = ?`,
     ).bind(t, Number(b.render_s || 0), b.peak_vram_mb ?? null, cost, b.output_key || null, Number(b.output_bytes || 0),
-      b.backend ? String(b.backend).slice(0, 16) : null, task.id),
+      b.backend ? String(b.backend).slice(0, 16) : null, b.denoiser === undefined || b.denoiser === null ? null
+        : String(b.denoiser).slice(0, 80), task.id),
     env.DB.prepare("UPDATE jobs SET spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?").bind(cost, t, task.job_id),
     // runs after the task row above released its lease: only the worker's OTHER leases (its next view) count
     env.DB.prepare(
@@ -898,7 +918,11 @@ async function failTask(req: Request, env: Env): Promise<Response> {
       t, cost, w.id,
     ),
   ]);
-  await logEvent(env, "task_failed", task.job_id, { task: task.id, reason: b.reason, oom: !!b.oom, next: status, gpu: w.gpu_name });
+  await logEvent(env, "task_failed", task.job_id, {
+    task: task.id, reason: b.reason, oom: !!b.oom, next: status, gpu: w.gpu_name,
+    // the log file in the storage is written over by the next try
+    log: String(b.log_tail || "").slice(-1500) || undefined,
+  });
   await maybeFinishJob(env, task.job_id);
   return json({ ok: true, next_status: status });
 }
@@ -906,7 +930,11 @@ async function failTask(req: Request, env: Env): Promise<Response> {
 async function bye(req: Request, env: Env): Promise<Response> {
   const w = await requireWorker(req, env);
   const b = await body<any>(req);
-  const destroyed = await endWorker(env, w, String(b.reason || "bye"));
+  const reason = String(b.reason || "bye");
+  if (reason === "bad_files" && w.instance_id)        // could not get a scene's files twice: skip this host for 7 days
+    await env.DB.prepare("UPDATE pool_instances SET end_reason = ? WHERE provider = ? AND instance_id = ?")
+      .bind(reason, w.provider, w.instance_id).run();
+  const destroyed = await endWorker(env, w, reason);
   if (w.provider === "salad") await saladMaybeScaleDown(env, w.pool_id);
   return json({ ok: true, destroyed });
 }
@@ -952,18 +980,27 @@ async function reap(env: Env): Promise<Record<string, unknown>> {
 
   // 1. Expired leases -> back to queue (or failed after too many attempts).
   const expired = await env.DB.prepare(
-    `SELECT t.id, t.job_id, t.attempts, j.status AS job_status FROM tasks t JOIN jobs j ON j.id = t.job_id
-     WHERE t.status = 'leased' AND t.lease_expires < ?`,
+    `SELECT t.id, t.name, t.job_id, t.attempts, t.lost, t.gpu_name, j.status AS job_status,
+            (SELECT vram_mb FROM workers WHERE id = t.lease_worker) AS vram_mb
+     FROM tasks t JOIN jobs j ON j.id = t.job_id WHERE t.status = 'leased' AND t.lease_expires < ?`,
   )
     .bind(t)
     .all<any>();
   for (const e of expired.results) {
+    // Machines are lost all the time (about one an hour each), so one loss says nothing: of 44 pictures that needed a
+    // third try in December 2026, 23 were finished by it. But three in a row means the picture is too much for them.
     const next = e.job_status !== "active" ? "cancelled" : e.attempts >= maxAttempts ? "failed" : "queued";
+    const lostN = Number(e.lost || 0) + 1;
+    const why = next === "failed" && lostN >= 2
+      ? `stopped: ${lostN} machines were lost while rendering this view (last: ${e.gpu_name}, ` +
+        `${Math.round((e.vram_mb || 0) / 1024)} GB); probably too much for their graphics or main memory`
+      : "machine lost while rendering this view";
     await env.DB.prepare(
-      "UPDATE tasks SET status = ?, lease_worker = NULL, lease_expires = NULL, error = COALESCE(error, 'lease expired') WHERE id = ? AND status = 'leased'",
+      "UPDATE tasks SET status = ?, lost = ?, lease_worker = NULL, lease_expires = NULL, error = ? WHERE id = ? AND status = 'leased'",
     )
-      .bind(next, e.id)
+      .bind(next, lostN, why, e.id)
       .run();
+    if (next === "failed") await logEvent(env, "view_stopped", e.job_id, { view: e.name, why });
     await maybeFinishJob(env, e.job_id);
   }
   report.leases_expired = expired.results.length;
@@ -991,6 +1028,26 @@ async function reap(env: Env): Promise<Record<string, unknown>> {
   }
   report.workers_ended = killed;
 
+  // 2b. Salad groups of ended jobs. A container that Salad restarted (OOM-killed, moved node) never re-registers, so
+  //     step 2 cannot see it, and saladMaybeScaleDown keeps a group while any other job has queued work.
+  //     Step 5 catches such a group too, but only after its launch timeout; an ended job needs no wait. Groups with a
+  //     live worker are left alone: workers lease tasks from every active job.
+  const endedPools = await env.DB.prepare(
+    `SELECT p.id, p.job_id, p.provider_ref FROM pools p JOIN jobs j ON j.id = p.job_id
+     WHERE p.status = 'open' AND p.provider = 'salad' AND p.provider_ref IS NOT NULL
+       AND j.status IN ('done','partial','cancelled','failed','over_budget')
+       AND NOT EXISTS (SELECT 1 FROM workers w WHERE w.pool_id = p.id AND w.status IN ('idle','busy'))`,
+  ).all<any>();
+  let orphaned = 0;
+  for (const o of endedPools.results) {
+    if (await destroyInstance(env, "salad", o.provider_ref)) {
+      await env.DB.prepare("UPDATE pools SET status = 'closed' WHERE id = ?").bind(o.id).run();
+      await logEvent(env, "salad_group_orphan_stopped", o.job_id, { pool: o.id, group: o.provider_ref });
+      orphaned++;
+    }
+  }
+  report.salad_orphans_stopped = orphaned;
+
   // 3. Over budget.
   const today = await spentToday(env);
   report.today_usd = round(today);
@@ -1004,7 +1061,11 @@ async function reap(env: Env): Promise<Record<string, unknown>> {
   const active = await env.DB.prepare("SELECT id, spent_usd, max_usd FROM jobs WHERE status = 'active'").all<any>();
   for (const j of active.results) {
     const live = await liveJobCost(env, j.id, j.spent_usd);
-    if (live >= j.max_usd * 1.05) {
+    // Above its limit a job gets no more pictures out (see lease). Up to 1.05x it used to stay "active" for ever, with
+    // pictures nobody could take: once nothing of it is being rendered, it has to say so.
+    const used = j.spent_usd >= j.max_usd && !(await env.DB.prepare(
+      "SELECT 1 FROM tasks WHERE job_id = ? AND status = 'leased' LIMIT 1").bind(j.id).first());
+    if (live >= j.max_usd * 1.05 || used) {
       await env.DB.prepare("UPDATE jobs SET status = 'over_budget', updated_at = ? WHERE id = ?").bind(t, j.id).run();
       await logEvent(env, "job_over_budget", j.id, { live, max: j.max_usd });
     }
@@ -1160,7 +1221,9 @@ async function route(req: Request, env: Env): Promise<Response> {
   const origin = url.origin;
 
   if (p === "/v1/health" && m === "GET") {
-    return json({ ok: true, time: now(), storage: presignMode(env) ? "r2-presigned" : "worker-proxy", reaper: reaperReady(env) });
+    // can: what the broker on the user's computer may rely on (Broker._farm_can)
+    return json({ ok: true, time: now(), storage: presignMode(env) ? "r2-presigned" : "worker-proxy", reaper: reaperReady(env),
+      can: ["scene_filter", "scene_files"] });
   }
   if (p.startsWith("/v1/agent/") && m === "GET") {
     const f = p.slice("/v1/agent/".length);
@@ -1197,6 +1260,25 @@ async function route(req: Request, env: Env): Promise<Response> {
   if (mm && m === "GET") return getJob(env, mm[1]);
   mm = p.match(/^\/v1\/jobs\/([a-z0-9]+)\/cancel$/);
   if (mm && m === "POST") return cancelJob(env, mm[1]);
+  // Raise (or lower) a job's cap while it runs. 2026-12-14: a pano at $0.139 of $0.14 could not be saved.
+  // An over_budget job whose new cap is above its spend becomes active again; its unfinished tasks are queued.
+  mm = p.match(/^\/v1\/jobs\/([a-z0-9]+)\/budget$/);
+  if (mm && m === "POST") {
+    const b = await body<any>(req);
+    const v = Number(b.max_usd);
+    if (!(v > 0)) return fail(400, "max_usd must be a positive number");
+    const j = await env.DB.prepare("SELECT status, spent_usd FROM jobs WHERE id = ?").bind(mm[1]).first<any>();
+    if (!j) return fail(404, "no such job");
+    if (!["active", "over_budget", "paused_budget"].includes(j.status)) return fail(409, `job is ${j.status}`);
+    const reopen = j.status === "over_budget" && v > Number(j.spent_usd || 0);
+    await env.DB.prepare("UPDATE jobs SET max_usd = ?, status = ?, updated_at = ? WHERE id = ?")
+      .bind(v, reopen ? "active" : j.status, now(), mm[1]).run();
+    if (reopen) {
+      await env.DB.prepare("UPDATE tasks SET status = 'queued' WHERE job_id = ? AND status = 'cancelled'").bind(mm[1]).run();
+    }
+    await logEvent(env, "budget_changed", mm[1], { max_usd: v, reopened: reopen });
+    return json({ ok: true, max_usd: v, status: reopen ? "active" : j.status });
+  }
   mm = p.match(/^\/v1\/jobs\/([a-z0-9]+)\/claim$/);
   if (mm && m === "POST") {
     const b = await body<any>(req);
