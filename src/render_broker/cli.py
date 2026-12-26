@@ -1,4 +1,4 @@
-"""Command line for setup and for using the broker without Claude.
+"""Command line for setup and for using the broker without an AI agent.
 
   render-broker health
   render-broker market --vram 16

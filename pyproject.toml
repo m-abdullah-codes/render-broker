@@ -1,7 +1,12 @@
 [project]
 name = "render-broker"
 version = "1.0.0"
-description = "MCP server that renders Blender scenes on the cheapest rented GPUs and shuts them down the moment they are done."
+description = "MCP server that lets any AI agent render Blender scenes on the cheapest rented GPUs, and shuts them down the moment they are done."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "m-abdullah-codes" }]
+keywords = ["blender", "cycles", "rendering", "render-farm", "gpu", "mcp", "ai-agents", "cloudflare-workers"]
 requires-python = ">=3.10"
 dependencies = [
   "mcp>=1.9",
@@ -12,6 +17,10 @@ dependencies = [
 [project.scripts]
 render-broker-mcp = "render_broker.server:main"
 render-broker = "render_broker.cli:main"
+
+[project.urls]
+Repository = "https://github.com/m-abdullah-codes/render-broker"
+Issues = "https://github.com/m-abdullah-codes/render-broker/issues"
 
 [build-system]
 requires = ["hatchling"]

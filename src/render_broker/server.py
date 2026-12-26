@@ -1,4 +1,4 @@
-"""MCP server: the tools Claude uses to render on rented GPUs.
+"""MCP server: the tools an AI agent (any MCP client) uses to render on rented GPUs.
 
 Run:  uv run --directory <repo> render-broker-mcp
 """
@@ -33,7 +33,7 @@ How to work cheaply:
    where money is wasted.
 4. submit_render returns immediately; poll render_status every 30-60 s. Results are downloaded to
    output_dir automatically when the job finishes.
-5. Many Claude sessions can submit at the same time; each job gets its own machines. Nobody waits.
+5. Many agent sessions can submit at the same time; each job gets its own machines. Nobody waits.
 Machines shut themselves down when there is no work; you never need to stop them yourself, but
 cancel_render stops a job and its machines immediately.
 """
@@ -53,7 +53,7 @@ def broker() -> Broker:
 async def _run(fn, *a, **kw):
     try:
         return await anyio.to_thread.run_sync(functools.partial(fn, *a, **kw))
-    except Exception as e:  # tools return errors as data so Claude can react
+    except Exception as e:  # tools return errors as data so the agent can react
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 

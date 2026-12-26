@@ -1,6 +1,6 @@
 """The broker: turns "render these cameras" into uploaded files, a plan, a queued job and machines.
 
-One Broker lives in each MCP server process (one per Claude session). Sessions never wait for each
+One Broker lives in each MCP server process (one per agent session). Sessions never wait for each
 other: every job gets its own machines, and a background supervisor in every process keeps each
 active job supplied (re-launching after preemption, OOM or a dead host). Jobs are claimed with a
 short lease in the control plane, so exactly one live process supervises each job, and a job is

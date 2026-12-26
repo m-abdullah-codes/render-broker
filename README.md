@@ -1,14 +1,17 @@
 # Render Broker
 
-An MCP server that lets Claude render Blender scenes (360° virtual-tour panoramas, stills) on the
+**Works with any AI agent that supports [MCP](https://modelcontextprotocol.io)**: Claude Code, Codex, Cursor,
+Gemini CLI, VS Code, or your own. It also has a plain command line, so you can use it with no agent at all.
+
+Render Broker lets your agent render Blender scenes (360° virtual-tour panoramas, stills) on the
 **cheapest rented GPUs that fit the scene**, billed per second, with machines that **destroy
-themselves** the moment there is no work. Many Claude sessions can render at once; each job gets
+themselves** the moment there is no work. Many agent sessions can render at once; each job gets
 its own machines, so nobody waits for a turn.
 
 ```
- Claude session 1 ─┐  each session runs its own local MCP (stdio); sessions share nothing
- Claude session 2 ─┼─► render-broker MCP (your PC, Python)
- Claude session N ─┘     inspect scene in local Blender → hash & upload only new files ─────► Cloudflare R2
+ Agent session 1  ─┐  each session runs its own local MCP (stdio); sessions share nothing
+ Agent session 2  ─┼─► render-broker MCP (your PC, Python)
+ Agent session N  ─┘     inspect scene in local Blender → hash & upload only new files ─────► Cloudflare R2
                          live offers from Vast / Salad / RunPod → cost model → launch       (free egress)
                                      │ admin API                                                ▲  │
                                      ▼                                                          │  │
@@ -51,7 +54,14 @@ against the live market before anything is spent.
 ## Setup
 
 You need: a Cloudflare account (free plan is enough), and an account with at least one of
-Vast.ai / SaladCloud / RunPod with some prepaid credit. Run all commands from this folder.
+Vast.ai / SaladCloud / RunPod with some prepaid credit. On your PC: Blender, [uv](https://docs.astral.sh/uv/)
+and Node.js 22 or newer.
+
+```bash
+git clone https://github.com/m-abdullah-codes/render-broker.git
+cd render-broker
+```
+Run all commands from this folder.
 
 ### 1. Python side
 ```bash
@@ -86,10 +96,37 @@ uv run render-broker r2-lifecycle        # auto-delete job outputs after 14 days
 uv run render-broker market --vram 16    # live cost-per-work ranking
 ```
 
-### 4. Add it to Claude Code
+### 4. Add it to your AI agent
+Render Broker is a standard local (stdio) MCP server. Whatever the agent, the command it has to start is:
+```bash
+uv run --directory "<full path to this folder>" render-broker-mcp
+```
+
+**Claude Code**
 ```bash
 claude mcp add render-broker -s user -- uv run --directory "<full path to this folder>" render-broker-mcp
 ```
+
+**Codex**
+```bash
+codex mcp add render-broker -- uv run --directory "<full path to this folder>" render-broker-mcp
+```
+
+**Cursor, Gemini CLI and most other agents**: add this to the agent's MCP settings file (for example
+`~/.cursor/mcp.json` or `~/.gemini/settings.json`). On Windows write the path with `/` or `\\`.
+```json
+{
+  "mcpServers": {
+    "render-broker": {
+      "command": "uv",
+      "args": ["run", "--directory", "<full path to this folder>", "render-broker-mcp"]
+    }
+  }
+}
+```
+VS Code uses the same entry in `.vscode/mcp.json`, under `"servers"` instead of `"mcpServers"`.
+
+**No agent**: `uv run render-broker submit scene.blend --quality draft --wait` does the same from a terminal.
 
 ### 5. (Recommended) prepared Blender package
 Machines install Blender at boot. Without a package they download the official tarball from blender.org and
@@ -108,7 +145,7 @@ to blender.org. The Blender version must match your local Blender.
 The baked image (`worker-image` workflow) has Blender inside the image. That only pays off where the image
 download is free and fast; on Vast the 1 GB+ download was slow (12 minutes on one host).
 
-## Using it from Claude
+## Using it from your agent
 
 1. Build the scene with the Blender MCP and **save the .blend**.
 2. `estimate_render` → cost/time for each mode before spending anything. Jobs run in `cheapest` mode
@@ -155,7 +192,7 @@ cd .. && uv run render-broker health                      # ready, problems: []
 ```
 A deploy does not interrupt running jobs: requests in flight finish on the old version, machines that are
 already up keep their agent files and talk to the new control plane, new machines boot with the new files.
-The MCP servers only need a restart when `src/render_broker/` changes (restart the Claude sessions that use it).
+The MCP servers only need a restart when `src/render_broker/` changes (restart the agent sessions that use it).
 
 ## Limits
 
@@ -189,3 +226,8 @@ The MCP servers only need a restart when `src/render_broker/` changes (restart t
 | `blender_scripts/inspect_prepare.py` | runs in your Blender: cameras, VRAM estimate, content-addressed copy |
 | `worker/` | `bootstrap.py`, `agent.py`, `render_server.py`, `Dockerfile` |
 | `controlplane/` | Cloudflare Worker: queue, leases, accounting, reaper |
+
+## License
+
+[MIT](LICENSE). Blender is separate software under the GNU GPL: the prepared package and the baked image contain it,
+so if you share either of them with others, follow [Blender's license](https://www.blender.org/about/license/).

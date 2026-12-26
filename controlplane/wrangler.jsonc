@@ -15,7 +15,7 @@
     }
   ],
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "render-broker" }],
-  // The reaper. Runs even when every Claude session and your PC are off.
+  // The reaper. Runs even when every agent session and your PC are off.
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
     "R2_BUCKET_NAME": "render-broker",

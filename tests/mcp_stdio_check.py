@@ -1,4 +1,4 @@
-"""Talks to the MCP server over stdio exactly like Claude Code does (needs the local control plane, see e2e_local.py).
+"""Talks to the MCP server over stdio exactly like an AI agent (MCP client) does (needs the local control plane, see e2e_local.py).
 
   uv run python tests/mcp_stdio_check.py <scene.blend>
 """
