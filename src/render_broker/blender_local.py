@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
+import uuid
 from pathlib import Path
 
+from . import statefile
 from .config import BLENDER_SCRIPTS, Config
 
 _LOCK = threading.Lock()
@@ -61,18 +64,25 @@ def inspect(cfg: Config, blend_path: str, prepare: bool = False, max_texture: in
     cache_file = cache_dir / f"{key}.json"
     if key in _RESULTS:
         return _RESULTS[key]
-    if cache_file.exists():
-        info = json.loads(cache_file.read_text(encoding="utf-8"))
+    try:
+        info = json.loads(statefile.read_text(cache_file))
+    except (FileNotFoundError, ValueError):
+        info = None
+    if info is not None:
         if not prepare or Path(info.get("prepared", {}).get("blend", "")).exists():
             _RESULTS[key] = info
             return info
 
     def work():
-        out_dir = cfg.state_dir("prepared", key) if prepare else None
+        # A folder of its own: another session may be preparing the same scene right now, and with a shared one it
+        # could upload a scene.blend that we are still writing. The stored result points to finished files only.
+        out_dir = cfg.state_dir("prepared", f"{key}-{uuid.uuid4().hex[:8]}") if prepare else None
         info = _run(cfg, blend, out_dir, max_texture, timeout)
         info["cache_key"] = key
         if info.get("ok"):
-            cache_file.write_text(json.dumps(info), encoding="utf-8")
+            statefile.write_text(cache_file, json.dumps(info))
+        elif out_dir:
+            shutil.rmtree(out_dir, ignore_errors=True)
         _RESULTS[key] = info
 
     with _LOCK:

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from render_broker import blender_local
 from render_broker.broker import Broker, JobStore
 from render_broker.config import Config
 
@@ -59,3 +60,35 @@ def test_health_explains_a_missing_control_plane(tmp_path, url, says):
     assert says in h["control_plane"] and "unreachable" not in h["control_plane"]
     assert any("RB_CP_URL" in p for p in h["problems"])
     assert not any("control plane has no" in p for p in h["problems"])
+
+
+def test_sessions_never_prepare_a_scene_into_the_same_file(tmp_path, monkeypatch):
+    """Issue #6: one session uploaded the scene.blend that another one was still writing."""
+    scene = tmp_path / "scene.blend"
+    scene.write_bytes(b"scene")
+    cfg, folders = Config(home=tmp_path / "home"), []
+
+    def fake_blender(cfg, blend, out_dir, max_texture, timeout):
+        folders.append(out_dir)
+        if len(folders) == 3:
+            return {"ok": False, "error": "crashed"}
+        (out_dir / "scene.blend").write_bytes(b"prepared")
+        return {"ok": True, "prepared": {"blend": str(out_dir / "scene.blend"), "assets": []}}
+
+    def new_process(forget_result=True):
+        monkeypatch.setattr(blender_local, "_RESULTS", {})
+        monkeypatch.setattr(blender_local, "_RUNNING", {})
+        if forget_result:  # as when both started before either had finished
+            for f in (tmp_path / "home" / "inspect").glob("*.json"):
+                f.unlink()
+
+    monkeypatch.setattr(blender_local, "_run", fake_blender)
+    results = []
+    for _ in range(2):
+        new_process()
+        results.append(blender_local.inspect(cfg, str(scene), prepare=True)["prepared"]["blend"])
+    assert results[0] != results[1] and all(Path(r).read_bytes() == b"prepared" for r in results)
+    new_process(forget_result=False)  # a later session reuses the finished result
+    assert blender_local.inspect(cfg, str(scene), prepare=True)["prepared"]["blend"] == results[1] and len(folders) == 2
+    new_process()
+    assert not blender_local.inspect(cfg, str(scene), prepare=True)["ok"] and not folders[2].exists()
