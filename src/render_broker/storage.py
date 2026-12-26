@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 import httpx
 
+from . import statefile
 from .config import Config
 
 
@@ -109,7 +110,7 @@ class UploadIndex:
         self.path = path
         self.lock = threading.Lock()
         try:
-            self.data: dict[str, dict] = json.loads(path.read_text(encoding="utf-8"))
+            self.data: dict[str, dict] = json.loads(statefile.read_text(path))
         except Exception:
             self.data = {}
 
@@ -119,9 +120,7 @@ class UploadIndex:
     def add(self, key: str, size: int, src: str) -> None:
         with self.lock:
             self.data[key] = {"size": size, "src": src}
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.data), encoding="utf-8")
-            tmp.replace(self.path)
+            statefile.write_text(self.path, json.dumps(self.data))
 
 
 def get_storage(cfg: Config) -> Storage:

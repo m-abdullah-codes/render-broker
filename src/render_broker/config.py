@@ -158,6 +158,8 @@ class Config:
         out = []
         if not self.cp_url:
             out.append("RB_CP_URL is not set (deploy controlplane/ and put its URL here)")
+        elif not self.cp_url.startswith(("http://", "https://")):
+            out.append(f"RB_CP_URL must start with https:// (it is {self.cp_url!r})")
         if not self.admin_token:
             out.append("RB_ADMIN_TOKEN is not set (same value as the control plane's ADMIN_TOKEN secret)")
         if self.storage == "r2" and not (self.r2_account_id and self.r2_access_key_id and self.r2_secret_access_key):

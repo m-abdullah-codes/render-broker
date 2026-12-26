@@ -22,13 +22,15 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import blender_local, gpus, planner
+from . import blender_local, gpus, planner, statefile
 from .calibration import Calibration, eff_samples, scene_key
 from .config import Config, get_config
 from .cpclient import CPClient, CPError
 from .providers import enabled_providers, get_provider
 from .providers.base import LaunchSpec, boot_command
 from .storage import UploadIndex, get_storage
+
+SETUP_URL = "https://github.com/m-abdullah-codes/render-broker#setup"
 
 FORMATS = {"jpg": "JPEG", "jpeg": "JPEG", "png": "PNG", "exr": "OPEN_EXR", "webp": "WEBP"}
 EXT = {"JPEG": "jpg", "PNG": "png", "OPEN_EXR": "exr", "WEBP": "webp"}
@@ -75,19 +77,23 @@ class JobStore:
 
     def load(self, job_id: str) -> dict | None:
         try:
-            return json.loads(self.path(job_id).read_text(encoding="utf-8"))
+            return self._read(job_id)
         except Exception:
+            return None
+
+    def _read(self, job_id: str) -> dict | None:
+        """None only when there is no (readable JSON) file. A file that stays locked raises: it is not "no job"."""
+        try:
+            return json.loads(statefile.read_text(self.path(job_id)))
+        except (FileNotFoundError, ValueError):
             return None
 
     def save(self, st: dict) -> None:
         with self.lock:
-            p = self.path(st["id"])
-            tmp = p.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(st, indent=1), encoding="utf-8")
-            tmp.replace(p)
+            statefile.write_text(self.path(st["id"]), json.dumps(st, indent=1))
 
     def update(self, job_id: str, **kw) -> dict:
-        st = self.load(job_id) or {"id": job_id}
+        st = self._read(job_id) or {"id": job_id}
         st.update(kw)
         self.save(st)
         return st
@@ -97,7 +103,7 @@ class JobStore:
         out = []
         for f in files:
             try:
-                out.append(json.loads(f.read_text(encoding="utf-8")))
+                out.append(json.loads(statefile.read_text(f)))
             except Exception:
                 pass
         return out
@@ -662,10 +668,16 @@ class Broker:
             out["blender"] = f"not runnable: {e}"
             out["problems"].append(f"Blender not runnable at {self.cfg.blender_exe}")
         try:
-            h = self.cp.health()
-            out["control_plane"] = h
+            if not self.cfg.cp_url:
+                out["control_plane"] = f"not set up yet: follow {SETUP_URL}, then put its address in RB_CP_URL"
+                h = None
+            elif not self.cfg.cp_url.startswith(("http://", "https://")):
+                out["control_plane"] = "not checked: RB_CP_URL must start with https://"
+                h = None
+            else:
+                h = out["control_plane"] = self.cp.health()
             for p in self.cfg.providers:
-                if p != "local" and not h.get("reaper", {}).get(p):
+                if h is not None and p != "local" and not h.get("reaper", {}).get(p):
                     out["problems"].append(f"control plane has no {p} API key: launches on {p} will be refused")
         except Exception as e:
             out["control_plane"] = f"unreachable: {e}"

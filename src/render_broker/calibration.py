@@ -14,7 +14,7 @@ import statistics
 import threading
 from pathlib import Path
 
-from . import gpus
+from . import gpus, statefile
 
 PRIOR_K = 0.042
 CONST_S = 3.0
@@ -37,7 +37,7 @@ class Calibration:
         self.path = path
         self.lock = threading.Lock()
         try:
-            self.data = json.loads(path.read_text(encoding="utf-8"))
+            self.data = json.loads(statefile.read_text(path))
         except Exception:
             self.data = {"global_k": PRIOR_K, "scenes": {}}
         if not GLOBAL_K_MIN <= float(self.data.get("global_k", PRIOR_K)) <= GLOBAL_K_MAX or not self.data.get("prior_v2"):
@@ -46,9 +46,7 @@ class Calibration:
             self.data["prior_v2"] = True
 
     def _save(self):
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, indent=1), encoding="utf-8")
-        tmp.replace(self.path)
+        statefile.write_text(self.path, json.dumps(self.data, indent=1))
 
     def k(self, key: str) -> tuple[float, bool]:
         s = self.data["scenes"].get(key)
