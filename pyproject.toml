@@ -1,6 +1,6 @@
 [project]
 name = "render-broker"
-version = "1.0.0"
+version = "1.0.1"
 description = "MCP server that lets any AI agent render Blender scenes on the cheapest rented GPUs, and shuts them down the moment they are done."
 readme = "README.md"
 license = "MIT"

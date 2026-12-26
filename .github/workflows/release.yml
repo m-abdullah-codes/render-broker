@@ -33,7 +33,7 @@ jobs:
           print("pyproject:", project, "module:", module, "tag:", tag or "(none)")
           sys.exit(0 if project == module and tag in ("", f"v{project}") else "versions differ")
           PY
-      - run: uv run --locked pytest -q tests/test_planner.py
+      - run: uv run --locked pytest -q tests/test_planner.py tests/test_state.py
       - run: uv build
       - run: uvx twine check --strict dist/*
       - name: Install the wheel in a clean environment, on the oldest and a new Python
@@ -48,9 +48,20 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  windows:  # several processes sharing the state files only fail there
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+      - run: uv run --locked pytest -q tests/test_planner.py tests/test_state.py
+
   publish:
     if: github.event_name == 'release'
-    needs: build
+    needs: [build, windows]
     runs-on: ubuntu-latest
     environment:
       name: pypi
