@@ -61,7 +61,8 @@ and Node.js 22 or newer.
 git clone https://github.com/m-abdullah-codes/render-broker.git
 cd render-broker
 ```
-Run all commands from this folder.
+Run all commands from this folder. The agent side is also on [PyPI](https://pypi.org/project/render-broker/)
+(`render-broker`), but the control plane in step 2 is deployed from this folder.
 
 ### 1. Python side
 ```bash
@@ -89,7 +90,8 @@ Create an R2 API token (Cloudflare dashboard → R2 → Manage API tokens, "Obje
 the bucket) for the MCP's uploads.
 
 ### 3. Configure
-Copy `.env.example` to `.env` and fill in the URL, token, R2 keys and provider keys. Then:
+Copy `.env.example` to `.render-broker/.env` in your home folder, where it is found from anywhere (or to `.env` in
+this folder), and fill in the URL, token, R2 keys and provider keys. Then:
 ```bash
 uv run render-broker health              # everything should say ready, problems: []
 uv run render-broker r2-lifecycle        # auto-delete job outputs after 14 days
@@ -99,34 +101,36 @@ uv run render-broker market --vram 16    # live cost-per-work ranking
 ### 4. Add it to your AI agent
 Render Broker is a standard local (stdio) MCP server. Whatever the agent, the command it has to start is:
 ```bash
-uv run --directory "<full path to this folder>" render-broker-mcp
+uvx --from render-broker render-broker-mcp
 ```
+It reads `.render-broker/.env` in your home folder. To run your own copy of the code instead, use
+`uv run --directory "<full path to this folder>" render-broker-mcp`.
 
 **Claude Code**
 ```bash
-claude mcp add render-broker -s user -- uv run --directory "<full path to this folder>" render-broker-mcp
+claude mcp add render-broker -s user -- uvx --from render-broker render-broker-mcp
 ```
 
 **Codex**
 ```bash
-codex mcp add render-broker -- uv run --directory "<full path to this folder>" render-broker-mcp
+codex mcp add render-broker -- uvx --from render-broker render-broker-mcp
 ```
 
 **Cursor, Gemini CLI and most other agents**: add this to the agent's MCP settings file (for example
-`~/.cursor/mcp.json` or `~/.gemini/settings.json`). On Windows write the path with `/` or `\\`.
+`~/.cursor/mcp.json` or `~/.gemini/settings.json`):
 ```json
 {
   "mcpServers": {
     "render-broker": {
-      "command": "uv",
-      "args": ["run", "--directory", "<full path to this folder>", "render-broker-mcp"]
+      "command": "uvx",
+      "args": ["--from", "render-broker", "render-broker-mcp"]
     }
   }
 }
 ```
 VS Code uses the same entry in `.vscode/mcp.json`, under `"servers"` instead of `"mcpServers"`.
 
-**No agent**: `uv run render-broker submit scene.blend --quality draft --wait` does the same from a terminal.
+**No agent**: `uvx render-broker submit scene.blend --quality draft --wait` does the same from a terminal.
 
 ### 5. (Recommended) prepared Blender package
 Machines install Blender at boot. Without a package they download the official tarball from blender.org and
@@ -229,5 +233,5 @@ The MCP servers only need a restart when `src/render_broker/` changes (restart t
 
 ## License
 
-[MIT](LICENSE). Blender is separate software under the GNU GPL: the prepared package and the baked image contain it,
+[MIT](https://github.com/m-abdullah-codes/render-broker/blob/main/LICENSE). Blender is separate software under the GNU GPL: the prepared package and the baked image contain it,
 so if you share either of them with others, follow [Blender's license](https://www.blender.org/about/license/).

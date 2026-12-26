@@ -1,0 +1,65 @@
+name: release
+# Pull requests: build and check the package, publish nothing.
+# Publishing a GitHub release (tag v<version>): the same checks, then upload to PyPI. No password or token is
+# stored: PyPI trusts this workflow (trusted publisher: this repository, release.yml, environment "pypi").
+on:
+  pull_request:
+    paths: ["pyproject.toml", "uv.lock", "README.md", "LICENSE", "src/**", "worker/**", "blender_scripts/**", "tests/**", ".github/workflows/release.yml"]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+      - name: The tag, pyproject.toml and __version__ must agree
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib, sys
+          project = re.search(r'^version = "(.+)"', pathlib.Path("pyproject.toml").read_text(), re.M)[1]
+          module = re.search(r'^__version__ = "(.+)"', pathlib.Path("src/render_broker/__init__.py").read_text(), re.M)[1]
+          tag = os.environ["TAG"]
+          print("pyproject:", project, "module:", module, "tag:", tag or "(none)")
+          sys.exit(0 if project == module and tag in ("", f"v{project}") else "versions differ")
+          PY
+      - run: uv run --locked pytest -q tests/test_planner.py
+      - run: uv build
+      - run: uvx twine check --strict dist/*
+      - name: Install the wheel in a clean environment, on the oldest and a new Python
+        run: |
+          for py in 3.10 3.13; do
+            uvx --python "$py" --from dist/*.whl render-broker gen-token > /dev/null
+            uvx --python "$py" --from dist/*.whl python -c "import render_broker.server, render_broker.config as c; assert (c.WORKER_DIR / 'agent.py').is_file() and (c.BLENDER_SCRIPTS / 'inspect_prepare.py').is_file()"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/render-broker/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
